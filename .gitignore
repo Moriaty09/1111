@@ -1,0 +1,17 @@
+# 构建产物
+rmdb/build/
+build/
+
+# macOS
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+
+# 测试运行产生的数据库目录（在 build 下，双保险）
+*.log

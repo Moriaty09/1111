@@ -1,0 +1,17 @@
+CREATE TABLE departments (dept_id int, dept_name char(20));
+CREATE TABLE employees (emp_id int, dept_id int, emp_name char(20), salary int);
+INSERT INTO departments VALUES (10, 'Finance');
+INSERT INTO departments VALUES (20, 'HR');
+INSERT INTO departments VALUES (30, 'Sales');
+INSERT INTO departments VALUES (40, 'Engineering');
+INSERT INTO departments VALUES (50, 'Marketing');
+INSERT INTO employees VALUES (1, 10, 'Alice', 65000);
+INSERT INTO employees VALUES (2, 20, 'Bob', 48000);
+INSERT INTO employees VALUES (3, 30, 'Charlie', 52000);
+INSERT INTO employees VALUES (4, 40, 'Diana', 70000);
+INSERT INTO employees VALUES (5, 50, 'Eve', 55000);
+SELECT departments.dept_name, employees.emp_name FROM departments JOIN employees ON departments.dept_id = employees.dept_id;
+EXPLAIN ANALYZE SELECT departments.dept_name, employees.emp_name FROM departments JOIN employees ON departments.dept_id = employees.dept_id;
+CREATE INDEX employees(dept_id);
+SELECT departments.dept_name, employees.emp_name FROM departments JOIN employees ON departments.dept_id = employees.dept_id;
+EXPLAIN ANALYZE SELECT departments.dept_name, employees.emp_name FROM departments JOIN employees ON departments.dept_id = employees.dept_id;
