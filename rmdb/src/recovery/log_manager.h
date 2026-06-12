@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <vector>
 #include <iostream>
@@ -365,13 +367,18 @@ public:
     
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
+    void group_commit_flush(lsn_t my_lsn);
 
     LogBuffer* get_log_buffer() { return &log_buffer_; }
 
-private:    
+private:
     std::atomic<lsn_t> global_lsn_{0};  // 全局lsn，递增，用于为每条记录分发lsn
     std::mutex latch_;                  // 用于对log_buffer_的互斥访问
     LogBuffer log_buffer_;              // 日志缓冲区
-    lsn_t persist_lsn_;                 // 记录已经持久化到磁盘中的最后一条日志的日志号
+    std::atomic<lsn_t> persist_lsn_{-1};  // 记录已经持久化到磁盘中的最后一条日志的日志号
     DiskManager* disk_manager_;
+    // 组提交：首个进入者充当leader做一次合并刷盘，期间到达的提交者等待下一轮
+    std::mutex gc_mtx_;
+    std::condition_variable gc_cv_;
+    bool gc_flushing_ = false;
 }; 

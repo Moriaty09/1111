@@ -219,7 +219,7 @@ std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, O
  * @return bool 返回目标键值对是否存在
  */
 bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transaction *transaction) {
-    std::scoped_lock lock{root_latch_};
+    std::shared_lock lock{root_latch_};
     // 1. 获取目标key值所在的叶子结点
     auto leaf_pair = find_leaf_page(key, Operation::FIND, transaction);
     IxNodeHandle *leaf = leaf_pair.first;
@@ -569,6 +569,7 @@ bool IxIndexHandle::coalesce(IxNodeHandle **neighbor_node, IxNodeHandle **node, 
  * @note iid和rid存的不是一个东西，rid是上层传过来的记录位置，iid是索引内部生成的索引槽位置
  */
 Rid IxIndexHandle::get_rid(const Iid &iid) const {
+    std::shared_lock lock{root_latch_};
     IxNodeHandle *node = fetch_node(iid.page_no);
     if (iid.slot_no >= node->get_size()) {
         buffer_pool_manager_->unpin_page(node->get_page_id(), false);
@@ -590,7 +591,7 @@ Rid IxIndexHandle::get_rid(const Iid &iid) const {
  * 可用*(int *)key转换回去
  */
 Iid IxIndexHandle::lower_bound(const char *key) {
-    std::scoped_lock lock{root_latch_};
+    std::shared_lock lock{root_latch_};
     auto leaf_pair = find_leaf_page(key, Operation::FIND, nullptr);
     IxNodeHandle *leaf = leaf_pair.first;
     int pos = leaf->lower_bound(key);
@@ -613,7 +614,7 @@ Iid IxIndexHandle::lower_bound(const char *key) {
  * @return Iid
  */
 Iid IxIndexHandle::upper_bound(const char *key) {
-    std::scoped_lock lock{root_latch_};
+    std::shared_lock lock{root_latch_};
     auto leaf_pair = find_leaf_page(key, Operation::FIND, nullptr);
     IxNodeHandle *leaf = leaf_pair.first;
     // 叶子内第一个大于key的位置（叶子内的upper_bound范围应从0开始，这里用lower_bound跳过等于key的项）

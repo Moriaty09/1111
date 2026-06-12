@@ -27,13 +27,9 @@ DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<
  * @param {int} num_bytes 要写入磁盘的数据大小
  */
 void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int num_bytes) {
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
+    // pwrite原子地按绝对偏移写入：不依赖共享fd偏移，无lseek竞态，可在缓冲池锁外并发调用
     off_t page_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    if (lseek(fd, page_offset, SEEK_SET) == -1) {
-        throw UnixError();
-    }
-    // 2.调用write()函数
-    ssize_t bytes_write = write(fd, offset, num_bytes);
+    ssize_t bytes_write = pwrite(fd, offset, num_bytes, page_offset);
     if (bytes_write != num_bytes) {
         throw InternalError("DiskManager::write_page Error");
     }
@@ -47,13 +43,9 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
  * @param {int} num_bytes 读取的数据量大小
  */
 void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_bytes) {
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
+    // pread原子地按绝对偏移读取：不依赖共享fd偏移，无lseek竞态，可在缓冲池锁外并发调用
     off_t page_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    if (lseek(fd, page_offset, SEEK_SET) == -1) {
-        throw UnixError();
-    }
-    // 2.调用read()函数
-    ssize_t bytes_read = read(fd, offset, num_bytes);
+    ssize_t bytes_read = pread(fd, offset, num_bytes, page_offset);
     if (bytes_read != num_bytes) {
         throw InternalError("DiskManager::read_page Error");
     }

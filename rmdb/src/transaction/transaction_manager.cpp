@@ -390,7 +390,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         CommitLogRecord commit_log(txn->get_transaction_id());
         commit_log.prev_lsn_ = txn->get_prev_lsn();
         txn->set_prev_lsn(log_manager->add_log_to_buffer(&commit_log));
-        log_manager->flush_log_to_disk();
+        log_manager->group_commit_flush(txn->get_prev_lsn());
     }
     // 5. 更新事务状态
     txn->set_state(TransactionState::COMMITTED);
@@ -431,7 +431,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         AbortLogRecord abort_log(txn->get_transaction_id());
         abort_log.prev_lsn_ = txn->get_prev_lsn();
         txn->set_prev_lsn(log_manager->add_log_to_buffer(&abort_log));
-        log_manager->flush_log_to_disk();
+        log_manager->group_commit_flush(txn->get_prev_lsn());
     }
     // 5. 更新事务状态
     txn->set_state(TransactionState::ABORTED);

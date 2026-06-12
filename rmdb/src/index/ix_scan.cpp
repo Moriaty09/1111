@@ -10,11 +10,9 @@ See the Mulan PSL v2 for more details. */
 
 #include "ix_scan.h"
 
-/**
- * @brief 
- * @todo 加上读锁（需要使用缓冲池得到page）
- */
 void IxScan::next() {
+    // 树级共享锁：与插入/删除（独占）互斥，防止读到正在被memmove的结点内容
+    std::shared_lock lock{ih_->root_latch_};
     assert(!is_end());
     IxNodeHandle *node = ih_->fetch_node(iid_.page_no);
     assert(node->is_leaf_page());

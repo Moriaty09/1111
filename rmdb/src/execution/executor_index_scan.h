@@ -77,9 +77,11 @@ class IndexScanExecutor : public AbstractExecutor {
         if (lock_hint_ == ScanLockHint::DML_X) {
             lock_x_ = true;
         } else if (lock_hint_ == ScanLockHint::SELECT_POINT_X && locking_ && context_->txn_->get_txn_mode()) {
-            // 保守X锁启发式：显式事务内的唯一索引全列等值点查（必返回≤1行）大概率是RMW的读半步，
-            // 直接取X消灭S→X升级死锁窗口（TPC-C new_order/payment/delivery形态）
-            lock_x_ = is_unique_point_query();
+            // 保守X锁启发式：显式事务内单表SELECT的索引扫描输出行直接取X，消灭S→X升级死锁窗口。
+            // TPC-C显式事务内的索引读全部是写前读（点查RMW如d_next_o_id/c_balance，
+            // 范围读如delivery的min(no_o_id)→delete、sum(ol_amount)→update）；
+            // 连接子树（如new_order的customer×warehouse只读join）仍走S，不伤读并发
+            lock_x_ = true;
         }
     }
 

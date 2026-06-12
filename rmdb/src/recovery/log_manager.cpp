@@ -39,6 +39,31 @@ void LogManager::flush_log_to_disk() {
     if (log_buffer_.offset_ > 0) {
         disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
         log_buffer_.offset_ = 0;
-        persist_lsn_ = global_lsn_ - 1;
+        persist_lsn_.store(global_lsn_.load() - 1);
+    }
+}
+
+/**
+ * 组提交：保证lsn<=my_lsn的日志已落盘后返回。
+ * 首个进入者作为leader执行一次合并刷盘（把缓冲中所有已入队的提交记录一并带下），
+ * 刷盘期间到达的提交者在条件变量上等待，由下一任leader带下——
+ * 并发提交的N次write()合并为~1次（对标InnoDB group commit）
+ */
+void LogManager::group_commit_flush(lsn_t my_lsn) {
+    if (my_lsn == INVALID_LSN) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(gc_mtx_);
+    while (persist_lsn_.load() < my_lsn) {
+        if (!gc_flushing_) {
+            gc_flushing_ = true;
+            lk.unlock();
+            flush_log_to_disk();
+            lk.lock();
+            gc_flushing_ = false;
+            gc_cv_.notify_all();
+        } else {
+            gc_cv_.wait(lk);
+        }
     }
 }

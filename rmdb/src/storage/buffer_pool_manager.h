@@ -30,14 +30,32 @@ See the Mulan PSL v2 for more details. */
 
 class BufferPoolManager {
    private:
+    /* 分片（lock striping，对标InnoDB buffer pool instances）：
+     * 每个shard拥有独立的{latch, page_table, free_list, replacer}与一段静态划分的帧子集；
+     * 页面按PageId哈希固定归属某shard，victim只在本shard内找，帧不跨shard迁移。
+     * 小池（<1024，unit_test场景）退化为单shard，行为与未分片完全一致 */
+    struct BpmShard {
+        std::mutex latch;
+        std::unordered_map<PageId, frame_id_t, PageIdHash> page_table;
+        std::list<frame_id_t> free_list;
+        std::unique_ptr<Replacer> replacer;
+    };
+    static constexpr int BPM_MAX_SHARDS = 16;  // 2的幂
+
     size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
     Page *pages_;           // buffer_pool中的Page对象数组，在构造空间中申请内存空间，在析构函数中释放，大小为BUFFER_POOL_SIZE
-    std::unordered_map<PageId, frame_id_t, PageIdHash> page_table_; // 帧号和页面号的映射哈希表，用于根据页面的PageId定位该页面的帧编号
-    std::list<frame_id_t> free_list_;   // 空闲帧编号的链表
+    std::unordered_map<PageId, frame_id_t, PageIdHash> page_table_; // （保留成员，分片后未使用）
+    std::list<frame_id_t> free_list_;   // （保留成员，分片后未使用）
     DiskManager *disk_manager_;
-    Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
-    std::mutex latch_;      // 用于共享数据结构的并发控制
+    Replacer *replacer_;    // （保留成员，分片后未使用）
+    std::mutex latch_;      // （保留成员，分片后未使用）
     bool use_mmap_ = true;  // pages_是否来自mmap（失败时回退new[]）
+    int shard_cnt_ = 1;
+    BpmShard shards_[BPM_MAX_SHARDS];
+
+    BpmShard &shard_of(const PageId &id) {
+        return shards_[PageIdHash()(id) & (shard_cnt_ - 1)];
+    }
 
    public:
     BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
@@ -52,17 +70,14 @@ class BufferPoolManager {
             pages_ = new Page[pool_size_];
             use_mmap_ = false;
         }
-        // 可以被Replacer改变
-        if (REPLACER_TYPE.compare("LRU"))
-            replacer_ = new LRUReplacer(pool_size_);
-        else if (REPLACER_TYPE.compare("CLOCK"))
-            replacer_ = new LRUReplacer(pool_size_);
-        else {
-            replacer_ = new LRUReplacer(pool_size_);
+        replacer_ = new LRUReplacer(pool_size_);
+        shard_cnt_ = pool_size_ >= 1024 ? BPM_MAX_SHARDS : 1;
+        for (int s = 0; s < shard_cnt_; ++s) {
+            shards_[s].replacer = std::make_unique<LRUReplacer>(pool_size_);
         }
-        // 初始化时，所有的page都在free_list_中
+        // 帧按round-robin静态划分给各shard
         for (size_t i = 0; i < pool_size_; ++i) {
-            free_list_.emplace_back(static_cast<frame_id_t>(i));  // static_cast转换数据类型
+            shards_[i % shard_cnt_].free_list.emplace_back(static_cast<frame_id_t>(i));
         }
     }
 
@@ -95,7 +110,11 @@ class BufferPoolManager {
     void flush_all_pages(int fd);
 
    private:
-    bool find_victim_page(frame_id_t* frame_id);
+    bool find_victim_page(frame_id_t* frame_id);  // （保留接口，分片后未使用）
 
-    void update_page(Page* page, PageId new_page_id, frame_id_t new_frame_id);
+    bool find_victim_page(BpmShard &shard, frame_id_t* frame_id);
+
+    void update_page(Page* page, PageId new_page_id, frame_id_t new_frame_id);  // （保留接口，分片后未使用）
+
+    void update_page(BpmShard &shard, Page* page, PageId new_page_id, frame_id_t new_frame_id);
 };
