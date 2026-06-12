@@ -16,6 +16,29 @@ See the Mulan PSL v2 for more details. */
  * @param {Context*} context
  * @return {unique_ptr<RmRecord>} rid对应的记录对象指针
  */
+/**
+ * @description: 把记录读入调用方提供的缓冲（扫描热路径用，免每行make_unique+扩容）
+ * @return {bool} 记录存在且已拷贝返回true；slot为空返回false
+ */
+bool RmFileHandle::get_record_into(const Rid& rid, RmRecord* out) const {
+    RmPageHandle page_handle = fetch_page_handle(rid.page_no);
+    if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        return false;
+    }
+    if (!out->allocated_ || out->size != file_hdr_.record_size) {
+        if (out->allocated_) {
+            delete[] out->data;
+        }
+        out->data = new char[file_hdr_.record_size];
+        out->size = file_hdr_.record_size;
+        out->allocated_ = true;
+    }
+    memcpy(out->data, page_handle.get_slot(rid.slot_no), file_hdr_.record_size);
+    buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+    return true;
+}
+
 std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* context) const {
     // 1. 获取指定记录所在的page handle
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);

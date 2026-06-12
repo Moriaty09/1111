@@ -34,6 +34,7 @@ class IndexScanExecutor : public AbstractExecutor {
     Rid rid_;
     std::unique_ptr<RecScan> scan_;
     std::unique_ptr<RmRecord> cur_rec_;  // 当前位置的（MVCC可见版本）记录
+    RmRecord scan_buf_;                  // 扫描复用缓冲（get_record_into目标，免每行堆分配）
 
     ScanLockHint lock_hint_;
     bool locking_ = false;  // 本扫描是否走SS2PL加锁路径（非MVCC且有事务上下文）
@@ -248,47 +249,57 @@ class IndexScanExecutor : public AbstractExecutor {
                context_->txn_->get_isolation_level() == IsolationLevel::SERIALIZABLE;
     }
 
-    // 从当前扫描位置开始（含当前位置）找到第一条满足全部谓词条件的记录
+    // 从当前扫描位置开始（含当前位置）找到第一条满足全部谓词条件的记录。
+    // 非匹配行经复用缓冲scan_buf_读取与求值（零堆分配），仅命中行物化一次
     void find_next_match() {
         bool mvcc = is_mvcc();
         bool ser_select = is_ser_select();
         while (!scan_->is_end()) {
             rid_ = scan_->rid();
-            auto rec = fh_->get_record(rid_, context_);
+            if (!fh_->get_record_into(rid_, &scan_buf_)) {
+                scan_->next();
+                continue;
+            }
             scanned_rows_++;
             if (mvcc) {
                 if (ser_select) {
                     context_->txn_mgr_->ssi_check_read(tab_name_, rid_, fed_conds_, context_->txn_);
                 }
-                auto visible = context_->txn_mgr_->mvcc_resolve(tab_name_, rid_, rec.get(), context_->txn_);
+                auto visible = context_->txn_mgr_->mvcc_resolve(tab_name_, rid_, &scan_buf_, context_->txn_);
                 if (visible == nullptr) {
                     scan_->next();
                     continue;
                 }
-                rec = std::make_unique<RmRecord>(visible->size, visible->data);
+                auto rec = std::make_unique<RmRecord>(visible->size, visible->data);
+                if (use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get())) {
+                    if (ser_select) {
+                        context_->txn_mgr_->ssi_record_read(tab_name_, rid_, context_->txn_);
+                    }
+                    cur_rec_ = std::move(rec);
+                    emitted_rows_++;
+                    break;
+                }
+                scan_->next();
+                continue;
             }
-            if (use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get())) {
-                if (!mvcc && locking_) {
+            if (use_bound_conds_ ? eval_bound(&scan_buf_) : eval_conds(cols_, fed_conds_, &scan_buf_)) {
+                if (locking_) {
                     // SS2PL：锁定命中行，拿到锁后重读重验证（等待锁期间行可能已被并发事务修改或删除）
                     if (lock_x_) {
                         context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid_, fh_->GetFd());
                     } else {
                         context_->lock_mgr_->lock_shared_on_record(context_->txn_, rid_, fh_->GetFd());
                     }
-                    if (!fh_->is_record(rid_)) {
+                    if (!fh_->get_record_into(rid_, &scan_buf_)) {
                         scan_->next();
                         continue;
                     }
-                    rec = fh_->get_record(rid_, context_);
-                    if (!(use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get()))) {
+                    if (!(use_bound_conds_ ? eval_bound(&scan_buf_) : eval_conds(cols_, fed_conds_, &scan_buf_))) {
                         scan_->next();
                         continue;
                     }
                 }
-                if (ser_select) {
-                    context_->txn_mgr_->ssi_record_read(tab_name_, rid_, context_->txn_);
-                }
-                cur_rec_ = std::move(rec);
+                cur_rec_ = std::make_unique<RmRecord>(scan_buf_);
                 emitted_rows_++;
                 break;
             }

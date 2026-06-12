@@ -73,6 +73,8 @@ class RmFileHandle {
 
     std::unique_ptr<RmRecord> get_record(const Rid &rid, Context *context) const;
 
+    bool get_record_into(const Rid &rid, RmRecord *out) const;  // 拷入调用方缓冲，免堆分配；不存在返回false
+
     Rid insert_record(char *buf, Context *context);
 
     void insert_record(const Rid &rid, char *buf);
