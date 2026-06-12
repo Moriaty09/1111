@@ -15,6 +15,7 @@ See the Mulan PSL v2 for more details. */
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <fstream>
 
 #include "index/ix.h"
@@ -285,8 +286,10 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     // 创建并打开索引文件
     ix_manager_->create_index(tab_name, index_cols);
     auto ih = ix_manager_->open_index(tab_name, index_cols);
-    // 把表中已有记录插入索引
+    // 把表中已有记录插入索引：先全表抽键排序再按序插入——
+    // 有序插入始终命中最右叶且无页内搬移，是B+树自底装载的低风险等价形态
     auto fh = fhs_.at(tab_name).get();
+    std::vector<std::pair<std::vector<char>, Rid>> entries;
     for (RmScan scan(fh); !scan.is_end(); scan.next()) {
         auto rec = fh->get_record(scan.rid(), context);
         std::vector<char> key(col_tot_len);
@@ -295,7 +298,19 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
             memcpy(key.data() + offset, rec->data + col.offset, col.len);
             offset += col.len;
         }
-        ih->insert_entry(key.data(), scan.rid(), context == nullptr ? nullptr : context->txn_);
+        entries.emplace_back(std::move(key), scan.rid());
+    }
+    std::sort(entries.begin(), entries.end(), [&](const auto &a, const auto &b) {
+        int offset = 0;
+        for (auto &col : index_cols) {
+            int cmp = ix_compare(a.first.data() + offset, b.first.data() + offset, col.type, col.len);
+            if (cmp != 0) return cmp < 0;
+            offset += col.len;
+        }
+        return false;
+    });
+    for (auto &entry : entries) {
+        ih->insert_entry(entry.first.data(), entry.second, context == nullptr ? nullptr : context->txn_);
     }
     auto index_name = ix_manager_->get_index_name(tab_name, index_cols);
     ihs_.emplace(index_name, std::move(ih));

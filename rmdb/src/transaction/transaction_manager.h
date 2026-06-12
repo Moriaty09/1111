@@ -62,6 +62,10 @@ public:
 
     Transaction* begin(Transaction* txn, LogManager* log_manager);
 
+    // 静态检查点quiesce屏障：挡住新事务并等待活跃事务（除自身）排空/恢复
+    void quiesce_begin(Transaction* self);
+    void quiesce_end();
+
     void commit(Transaction* txn, LogManager* log_manager);
 
     void abort(Transaction* txn, LogManager* log_manager);
@@ -187,6 +191,10 @@ public:
 
 
 private:
+    // 静态检查点：ckpt_gate_独占时新事务的begin被阻塞；active_txns_为未终结事务数
+    std::shared_mutex ckpt_gate_;
+    std::atomic<int> active_txns_{0};
+
     // 回滚单条写操作（同时维护索引）
     void rollback_write_record(WriteRecord* write_record, Context* context);
 

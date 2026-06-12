@@ -24,6 +24,7 @@ class SortExecutor : public AbstractExecutor {
     std::vector<ColMeta> order_metas_;          // 排序键在子节点schema中的元数据
     std::vector<bool> is_descs_;                // 每个排序键是否降序
     int limit_;                                 // limit值，-1表示无limit
+    static constexpr int TOPN_MAX = 1024;       // limit不超过此值时走top-N堆
     std::vector<std::unique_ptr<RmRecord>> tuples_;
     size_t pos_;
 
@@ -42,20 +43,58 @@ class SortExecutor : public AbstractExecutor {
     void beginTuple() override {
         tuples_.clear();
         pos_ = 0;
+        // 排序键比较：<0表示a排在b前
+        auto key_cmp = [&](const RmRecord *a, const RmRecord *b) -> int {
+            for (size_t i = 0; i < order_metas_.size(); i++) {
+                auto &meta = order_metas_[i];
+                int cmp = compare_value(a->data + meta.offset, meta.type, meta.len,
+                                        b->data + meta.offset, meta.type, meta.len);
+                if (cmp != 0) {
+                    return is_descs_[i] ? -cmp : cmp;
+                }
+            }
+            return 0;
+        };
+        if (limit_ >= 0 && limit_ <= TOPN_MAX) {
+            // top-N堆：K大小的大顶堆（堆顶=保留集中最靠后的），N条输入只做O(N logK)。
+            // (key,seq)复合比较保证与stable_sort一致的稳定序
+            using HeapItem = std::pair<std::unique_ptr<RmRecord>, size_t>;
+            auto before = [&](const HeapItem &a, const HeapItem &b) {
+                int cmp = key_cmp(a.first.get(), b.first.get());
+                return cmp != 0 ? cmp < 0 : a.second < b.second;
+            };
+            std::vector<HeapItem> heap;
+            heap.reserve(limit_ + 1);
+            size_t seq = 0;
+            for (prev_->beginTuple(); !prev_->is_end(); prev_->nextTuple()) {
+                if ((int)heap.size() < limit_) {
+                    heap.emplace_back(prev_->Next(), seq++);
+                    std::push_heap(heap.begin(), heap.end(), before);
+                } else if (limit_ > 0) {
+                    auto rec = prev_->Next();
+                    HeapItem cand{std::move(rec), seq++};
+                    if (before(cand, heap.front())) {
+                        std::pop_heap(heap.begin(), heap.end(), before);
+                        heap.back() = std::move(cand);
+                        std::push_heap(heap.begin(), heap.end(), before);
+                    }
+                } else {
+                    break;  // limit 0：无需消费剩余输入
+                }
+            }
+            std::sort_heap(heap.begin(), heap.end(), before);
+            tuples_.reserve(heap.size());
+            for (auto &item : heap) {
+                tuples_.push_back(std::move(item.first));
+            }
+            return;
+        }
         for (prev_->beginTuple(); !prev_->is_end(); prev_->nextTuple()) {
             tuples_.push_back(prev_->Next());
         }
         std::stable_sort(tuples_.begin(), tuples_.end(),
                          [&](const std::unique_ptr<RmRecord> &a, const std::unique_ptr<RmRecord> &b) {
-                             for (size_t i = 0; i < order_metas_.size(); i++) {
-                                 auto &meta = order_metas_[i];
-                                 int cmp = compare_value(a->data + meta.offset, meta.type, meta.len,
-                                                         b->data + meta.offset, meta.type, meta.len);
-                                 if (cmp != 0) {
-                                     return is_descs_[i] ? cmp > 0 : cmp < 0;
-                                 }
-                             }
-                             return false;
+                             return key_cmp(a.get(), b.get()) < 0;
                          });
         if (limit_ >= 0 && tuples_.size() > (size_t)limit_) {
             tuples_.resize(limit_);

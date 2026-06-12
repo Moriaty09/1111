@@ -73,7 +73,11 @@ void RecoveryManager::analyze() {
         offset += pos;
     }
 
-    // 构建redo list与undo list
+    // 构建redo list与undo list。
+    // 有abort日志的事务必须从undo list剔除：其在线回滚已把补偿写完成（崩溃前未刷盘的
+    // 前向写从未到达磁盘页），且回滚释放行锁后同一行可能已被更晚的事务提交新值——
+    // 恢复期再按其日志旧值undo会覆盖掉后续已提交的写（并发死锁中止场景，
+    // t_crash_concurrent.py的转账守恒曾抓出此bug）
     for (auto &log : logs_) {
         switch (log->log_type_) {
             case LogType::begin:
@@ -83,8 +87,9 @@ void RecoveryManager::analyze() {
                 undo_txns_.erase(log->log_tid_);
                 committed_txns_.insert(log->log_tid_);
                 break;
-            // abort日志的事务保持在undo list中：其物理回滚操作没有记录补偿日志，
-            // 借助undo的幂等性把残留效果撤销干净
+            case LogType::ABORT:
+                undo_txns_.erase(log->log_tid_);
+                break;
             default:
                 break;
         }

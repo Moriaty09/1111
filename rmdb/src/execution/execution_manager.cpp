@@ -134,7 +134,10 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             case T_CreateStaticCheckpoint:
             {
                 // 静态检查点：
-                // (1) 测试约定创建检查点时没有正在运行的事务（单语句串行执行）
+                // (1) quiesce——阻塞新事务、等待活跃事务终结后再做检查点。
+                //     并发负载下若不静止，未提交写会被刷盘且其undo日志在检查点之前被
+                //     恢复跳过，崩溃后出现半截事务（t_crash_concurrent.py曾抓出此bug）
+                txn_mgr_->quiesce_begin(context->txn_);
                 // (2) 把仍保留在日志缓冲区中的内容写入日志文件
                 context->log_mgr_->flush_log_to_disk();
                 // (3) 把当前数据库缓冲区中的内容（脏页/文件头/元数据）写入数据库
@@ -149,6 +152,7 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                 std::ofstream restart_file("checkpoint.meta", std::ios::out | std::ios::trunc);
                 restart_file << log_size;
                 restart_file.close();
+                txn_mgr_->quiesce_end();
                 break;
             }
             default:

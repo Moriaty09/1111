@@ -30,7 +30,7 @@ for t in $SQL_TESTS; do
 done
 
 if [ "$MODE" != "quick" ]; then
-  for py in t3_stress.py t9_test.py t9_test2.py t10_test.py t_lock_stress.py tpcc_bench.py; do
+  for py in t3_stress.py t9_test.py t9_test2.py t10_test.py t_lock_stress.py t_crash_concurrent.py tpcc_bench.py; do
     if python3 "$py" >"/tmp/gate_${py%.py}.log" 2>&1; then
       echo "PASS $py"
     else

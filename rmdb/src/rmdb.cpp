@@ -258,7 +258,13 @@ void *client_handler(void *sock_fd) {
         }
     }
 
-    // Clear
+    // Clear：断连时中止遗留的活跃事务（释放其行锁，quiesce计数归还）
+    {
+        Transaction *leftover = txn_manager->get_transaction(txn_id);
+        if (leftover != nullptr) {
+            txn_manager->abort(leftover, log_manager.get());
+        }
+    }
     std::cout << "Terminating current client_connection..." << std::endl;
     close(fd);           // close a file descriptor.
     pthread_exit(NULL);  // terminate calling thread!

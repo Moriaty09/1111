@@ -9,6 +9,9 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "transaction_manager.h"
+
+#include <chrono>
+#include <thread>
 #include "execution/executor_abstract.h"
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
@@ -347,7 +350,12 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
         txn = new Transaction(next_txn_id_++, IsolationLevel::READ_COMMITTED);
         txn->set_start_ts(next_timestamp_++);
     }
-    // 3. 把开始事务加入到全局事务表中
+    // 3. 把开始事务加入到全局事务表中。
+    // ckpt_gate_共享段：静态检查点quiesce期间新事务在此排队
+    {
+        std::shared_lock<std::shared_mutex> gate(ckpt_gate_);
+        active_txns_.fetch_add(1);
+    }
     {
         std::unique_lock<std::mutex> lock(latch_);
         txn_map[txn->get_transaction_id()] = txn;
@@ -357,12 +365,38 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
 }
 
 /**
+ * 静态检查点quiesce：独占ckpt_gate_使新事务的begin阻塞，
+ * 然后等待活跃事务（除发起检查点语句自身的事务）全部终结。
+ * 调用方完成检查点后必须调quiesce_end()放行
+ */
+void TransactionManager::quiesce_begin(Transaction* self) {
+    ckpt_gate_.lock();
+    int self_active = 0;
+    if (self != nullptr && self->get_state() != TransactionState::COMMITTED &&
+        self->get_state() != TransactionState::ABORTED) {
+        self_active = 1;
+    }
+    while (active_txns_.load() > self_active) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void TransactionManager::quiesce_end() {
+    ckpt_gate_.unlock();
+}
+
+/**
  * @description: 事务的提交方法
  * @param {Transaction*} txn 需要提交的事务
  * @param {LogManager*} log_manager 日志管理器指针
  */
 void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     if (txn == nullptr) {
+        return;
+    }
+    // 已终结的事务（如语句因死锁被abort后，语句尾部的自动提交）直接忽略：
+    // 否则会给已中止事务追加commit日志，恢复时被误判为已提交
+    if (txn->get_state() == TransactionState::COMMITTED || txn->get_state() == TransactionState::ABORTED) {
         return;
     }
     // MVCC：分配提交时间戳并把本事务的版本标记为已提交
@@ -394,6 +428,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     }
     // 5. 更新事务状态
     txn->set_state(TransactionState::COMMITTED);
+    active_txns_.fetch_sub(1);
 }
 
 /**
@@ -403,6 +438,9 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
  */
 void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     if (txn == nullptr) {
+        return;
+    }
+    if (txn->get_state() == TransactionState::COMMITTED || txn->get_state() == TransactionState::ABORTED) {
         return;
     }
     // 1. 回滚所有写操作（逆序回滚）
@@ -435,6 +473,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     }
     // 5. 更新事务状态
     txn->set_state(TransactionState::ABORTED);
+    active_txns_.fetch_sub(1);
 }
 
 /**
