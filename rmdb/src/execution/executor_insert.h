@@ -67,8 +67,19 @@ class InsertExecutor : public AbstractExecutor {
                 throw InternalError("unique index violation: duplicate key");
             }
         }
+        // SS2PL：插入前取表IX（非MVCC路径）
+        bool locking = context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
+                       !context_->txn_->is_mvcc();
+        if (locking) {
+            context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+        }
         // Insert into record file
         rid_ = fh_->insert_record(rec.data, context_);
+        // 新行立即加X锁（持有到提交，阻止其他事务读到未提交插入；
+        // insert_record与加锁之间存在极窄的可见窗口，见优化方案§6.3）
+        if (locking) {
+            context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid_, fh_->GetFd());
+        }
 
         // WAL：写insert日志（事务的首条写日志前补写begin日志）
         if (context_ != nullptr && context_->txn_ != nullptr && context_->log_mgr_ != nullptr) {

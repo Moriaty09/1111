@@ -29,10 +29,15 @@ class SeqScanExecutor : public AbstractExecutor {
     std::unique_ptr<RecScan> scan_;     // table_iterator
     std::unique_ptr<RmRecord> cur_rec_; // 当前位置的（MVCC可见版本）记录
 
+    ScanLockHint lock_hint_;
+    bool locking_ = false;      // 本扫描是否走SS2PL加锁路径（非MVCC且有事务上下文）
+    bool row_locking_ = false;  // true=逐行加锁；false=已取表级锁覆盖
+
     SmManager *sm_manager_;
 
    public:
-    SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context) {
+    SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context,
+                    ScanLockHint lock_hint = ScanLockHint::SELECT_S) {
         sm_manager_ = sm_manager;
         tab_name_ = std::move(tab_name);
         conds_ = std::move(conds);
@@ -42,6 +47,10 @@ class SeqScanExecutor : public AbstractExecutor {
         len_ = cols_.back().offset + cols_.back().len;
 
         context_ = context;
+        lock_hint_ = lock_hint;
+        locking_ = context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
+                   !context_->txn_->is_mvcc() &&
+                   context_->txn_->get_isolation_level() != IsolationLevel::READ_UNCOMMITTED;
 
         fed_conds_ = conds_;
     }
@@ -50,6 +59,24 @@ class SeqScanExecutor : public AbstractExecutor {
         // SER事务的SELECT记录谓词读（空结果也记录）
         if (is_ser_select()) {
             context_->txn_mgr_->ssi_record_predicate(tab_name_, fed_conds_, context_->txn_);
+        }
+        if (locking_) {
+            if (fed_conds_.empty()) {
+                // 无条件全表扫描：取表级锁替代逐行锁（NLJ内表反复重扫时避免O(N*M)次行锁调用）
+                if (lock_hint_ == ScanLockHint::DML_X) {
+                    context_->lock_mgr_->lock_exclusive_on_table(context_->txn_, fh_->GetFd());
+                } else {
+                    context_->lock_mgr_->lock_shared_on_table(context_->txn_, fh_->GetFd());
+                }
+                row_locking_ = false;
+            } else {
+                if (lock_hint_ == ScanLockHint::DML_X) {
+                    context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+                } else {
+                    context_->lock_mgr_->lock_IS_on_table(context_->txn_, fh_->GetFd());
+                }
+                row_locking_ = true;
+            }
         }
         scan_ = std::make_unique<RmScan>(fh_);
         find_next_match();
@@ -116,6 +143,24 @@ class SeqScanExecutor : public AbstractExecutor {
                 rec = std::make_unique<RmRecord>(visible->size, visible->data);
             }
             if (eval_conds(cols_, fed_conds_, rec.get())) {
+                if (!mvcc && locking_ && row_locking_) {
+                    // SS2PL：锁定命中行（DML收集扫描直接X，读S），拿到锁后重读重验证
+                    //（等待锁期间行可能已被并发事务修改或删除）
+                    if (lock_hint_ == ScanLockHint::DML_X) {
+                        context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid_, fh_->GetFd());
+                    } else {
+                        context_->lock_mgr_->lock_shared_on_record(context_->txn_, rid_, fh_->GetFd());
+                    }
+                    if (!fh_->is_record(rid_)) {
+                        scan_->next();
+                        continue;
+                    }
+                    rec = fh_->get_record(rid_, context_);
+                    if (!eval_conds(cols_, fed_conds_, rec.get())) {
+                        scan_->next();
+                        continue;
+                    }
+                }
                 if (ser_select) {
                     context_->txn_mgr_->ssi_record_read(tab_name_, rid_, context_->txn_);
                 }

@@ -39,7 +39,18 @@ class DeleteExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> Next() override {
         bool mvcc = (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr &&
                      context_->txn_->is_mvcc());
+        // SS2PL：非MVCC时按表IX+行X加锁（行X通常已在rid收集扫描中取得，此处为重入快路径）
+        bool locking = !mvcc && context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr;
+        if (locking && !rids_.empty()) {
+            context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+        }
         for (auto &rid : rids_) {
+            if (locking) {
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, fh_->GetFd());
+                if (!fh_->is_record(rid)) {
+                    continue;  // 行在锁等待期间被并发事务删除
+                }
+            }
             if (mvcc) {
                 // MVCC删除：检测写写冲突后，仅在版本链上追加删除标记；
                 // 堆记录与索引保留，旧快照读者仍可见旧版本

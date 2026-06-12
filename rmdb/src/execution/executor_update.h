@@ -40,10 +40,21 @@ class UpdateExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> Next() override {
         bool mvcc = (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr &&
                      context_->txn_->is_mvcc());
+        // SS2PL：非MVCC时按表IX+行X加锁（行X通常已在rid收集扫描中取得，此处为重入快路径）
+        bool locking = !mvcc && context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr;
+        if (locking && !rids_.empty()) {
+            context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+        }
         for (auto &rid : rids_) {
             // MVCC：先检测写写冲突（冲突时抛异常回滚本事务）
             if (mvcc) {
                 context_->txn_mgr_->mvcc_check_write_conflict(tab_name_, rid, context_->txn_);
+            }
+            if (locking) {
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, fh_->GetFd());
+                if (!fh_->is_record(rid)) {
+                    continue;  // 行在锁等待期间被并发事务删除
+                }
             }
             auto old_rec = fh_->get_record(rid, context_);
             // 生成更新后的记录（算术set子句按SQL语义全部读取更新前的旧值求值）

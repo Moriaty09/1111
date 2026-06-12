@@ -91,13 +91,15 @@ class Portal
                     } else if (auto ap = std::dynamic_pointer_cast<AggPlan>(caption_plan)) {
                         sel_cols = ap->sel_cols_;
                     }
-                    std::unique_ptr<AbstractExecutor> root = convert_plan_executor(x->subplan_, context);
+                    std::unique_ptr<AbstractExecutor> root =
+                        convert_plan_executor(x->subplan_, context, ScanLockHint::SELECT_POINT_X);
                     return std::make_shared<PortalStmt>(PORTAL_ONE_SELECT, std::move(sel_cols), std::move(root), plan);
                 }
-                    
+
                 case T_Update:
                 {
-                    std::unique_ptr<AbstractExecutor> scan= convert_plan_executor(x->subplan_, context);
+                    std::unique_ptr<AbstractExecutor> scan =
+                        convert_plan_executor(x->subplan_, context, ScanLockHint::DML_X);
                     std::vector<Rid> rids;
                     for (scan->beginTuple(); !scan->is_end(); scan->nextTuple()) {
                         rids.push_back(scan->rid());
@@ -108,7 +110,8 @@ class Portal
                 }
                 case T_Delete:
                 {
-                    std::unique_ptr<AbstractExecutor> scan= convert_plan_executor(x->subplan_, context);
+                    std::unique_ptr<AbstractExecutor> scan =
+                        convert_plan_executor(x->subplan_, context, ScanLockHint::DML_X);
                     std::vector<Rid> rids;
                     for (scan->beginTuple(); !scan->is_end(); scan->nextTuple()) {
                         rids.push_back(scan->rid());
@@ -188,39 +191,42 @@ class Portal
     void drop(){}
 
 
-    std::unique_ptr<AbstractExecutor> convert_plan_executor(std::shared_ptr<Plan> plan, Context *context)
+    std::unique_ptr<AbstractExecutor> convert_plan_executor(std::shared_ptr<Plan> plan, Context *context,
+                                                            ScanLockHint lock_hint = ScanLockHint::SELECT_S)
     {
         if(auto x = std::dynamic_pointer_cast<ProjectionPlan>(plan)){
-            return std::make_unique<ProjectionExecutor>(convert_plan_executor(x->subplan_, context), 
+            return std::make_unique<ProjectionExecutor>(convert_plan_executor(x->subplan_, context, lock_hint),
                                                         x->sel_cols_);
         } else if(auto x = std::dynamic_pointer_cast<ScanPlan>(plan)) {
             if(x->tag == T_SeqScan) {
-                return std::make_unique<SeqScanExecutor>(sm_manager_, x->tab_name_, x->conds_, context);
+                return std::make_unique<SeqScanExecutor>(sm_manager_, x->tab_name_, x->conds_, context, lock_hint);
             }
             else {
                 // 索引扫描的条件包含普通谓词与INLJ运行时绑定的连接条件
                 std::vector<Condition> all_conds = x->conds_;
                 all_conds.insert(all_conds.end(), x->runtime_conds_.begin(), x->runtime_conds_.end());
-                return std::make_unique<IndexScanExecutor>(sm_manager_, x->tab_name_, all_conds, x->index_col_names_, context);
+                return std::make_unique<IndexScanExecutor>(sm_manager_, x->tab_name_, all_conds, x->index_col_names_,
+                                                           context, lock_hint);
             }
         } else if(auto x = std::dynamic_pointer_cast<JoinPlan>(plan)) {
-            std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);
-            std::unique_ptr<AbstractExecutor> right = convert_plan_executor(x->right_, context);
+            // 连接子树的读一律S锁（保守X仅用于单表点查RMW形态）
+            std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context, ScanLockHint::SELECT_S);
+            std::unique_ptr<AbstractExecutor> right = convert_plan_executor(x->right_, context, ScanLockHint::SELECT_S);
             // 注意conds_只能拷贝不能move，EXPLAIN渲染计划树时还需要读取连接条件
             std::unique_ptr<AbstractExecutor> join = std::make_unique<NestedLoopJoinExecutor>(
                                 std::move(left),
                                 std::move(right), x->conds_);
             return join;
         } else if(auto x = std::dynamic_pointer_cast<SortPlan>(plan)) {
-            return std::make_unique<SortExecutor>(convert_plan_executor(x->subplan_, context),
+            return std::make_unique<SortExecutor>(convert_plan_executor(x->subplan_, context, lock_hint),
                                             x->sel_cols_, x->is_descs_, x->limit_);
         } else if(auto x = std::dynamic_pointer_cast<AggPlan>(plan)) {
-            return std::make_unique<AggregationExecutor>(convert_plan_executor(x->subplan_, context),
+            return std::make_unique<AggregationExecutor>(convert_plan_executor(x->subplan_, context, lock_hint),
                                             x->sel_cols_, x->group_bys_, x->havings_);
         } else if(auto x = std::dynamic_pointer_cast<UnionPlan>(plan)) {
             std::vector<std::unique_ptr<AbstractExecutor>> children;
             for (auto &subplan : x->subplans_) {
-                children.push_back(convert_plan_executor(subplan, context));
+                children.push_back(convert_plan_executor(subplan, context, ScanLockHint::SELECT_S));
             }
             return std::make_unique<UnionExecutor>(std::move(children));
         }

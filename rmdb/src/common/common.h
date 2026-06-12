@@ -76,6 +76,12 @@ struct Value {
 
 enum CompOp { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE };
 
+/* 扫描算子的加锁提示（SS2PL接线，由Portal按语句形态决定）：
+ * SELECT_S       普通读：输出行加S锁
+ * SELECT_POINT_X 显式事务内的单表读：唯一索引全等值点查时直接加X锁（消解TPC-C RMW升级死锁），否则S
+ * DML_X          UPDATE/DELETE的rid收集扫描：输出行直接加X锁 */
+enum class ScanLockHint { SELECT_S, SELECT_POINT_X, DML_X };
+
 struct Condition {
     TabCol lhs_col;   // left-hand side column
     CompOp op;        // comparison operator

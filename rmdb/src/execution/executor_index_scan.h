@@ -35,18 +35,22 @@ class IndexScanExecutor : public AbstractExecutor {
     std::unique_ptr<RecScan> scan_;
     std::unique_ptr<RmRecord> cur_rec_;  // 当前位置的（MVCC可见版本）记录
 
+    ScanLockHint lock_hint_;
+    bool locking_ = false;  // 本扫描是否走SS2PL加锁路径（非MVCC且有事务上下文）
+    bool lock_x_ = false;   // 命中行加X锁（DML收集扫描，或显式事务内唯一点查的保守X）
+
     SmManager *sm_manager_;
 
    public:
     IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, std::vector<std::string> index_col_names,
-                    Context *context) {
+                    Context *context, ScanLockHint lock_hint = ScanLockHint::SELECT_S) {
         sm_manager_ = sm_manager;
         context_ = context;
         tab_name_ = std::move(tab_name);
         tab_ = sm_manager_->db_.get_table(tab_name_);
         conds_ = std::move(conds);
         // index_no_ = index_no;
-        index_col_names_ = index_col_names; 
+        index_col_names_ = index_col_names;
         index_meta_ = *(tab_.get_index_meta(index_col_names_));
         fh_ = sm_manager_->fhs_.at(tab_name_).get();
         cols_ = tab_.cols;
@@ -65,12 +69,31 @@ class IndexScanExecutor : public AbstractExecutor {
             }
         }
         fed_conds_ = conds_;
+
+        lock_hint_ = lock_hint;
+        locking_ = context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
+                   !context_->txn_->is_mvcc() &&
+                   context_->txn_->get_isolation_level() != IsolationLevel::READ_UNCOMMITTED;
+        if (lock_hint_ == ScanLockHint::DML_X) {
+            lock_x_ = true;
+        } else if (lock_hint_ == ScanLockHint::SELECT_POINT_X && locking_ && context_->txn_->get_txn_mode()) {
+            // 保守X锁启发式：显式事务内的唯一索引全列等值点查（必返回≤1行）大概率是RMW的读半步，
+            // 直接取X消灭S→X升级死锁窗口（TPC-C new_order/payment/delivery形态）
+            lock_x_ = is_unique_point_query();
+        }
     }
 
     void beginTuple() override {
         // SER事务的SELECT记录谓词读（空结果也记录）
         if (is_ser_select()) {
             context_->txn_mgr_->ssi_record_predicate(tab_name_, fed_conds_, context_->txn_);
+        }
+        if (locking_) {
+            if (lock_hint_ == ScanLockHint::DML_X) {
+                context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+            } else {
+                context_->lock_mgr_->lock_IS_on_table(context_->txn_, fh_->GetFd());
+            }
         }
         auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_meta_.cols)).get();
         // 构造扫描区间的上下界key（最左前缀匹配：等值条件向后延伸，遇到第一个范围条件后停止）
@@ -241,6 +264,23 @@ class IndexScanExecutor : public AbstractExecutor {
                 rec = std::make_unique<RmRecord>(visible->size, visible->data);
             }
             if (eval_conds(cols_, fed_conds_, rec.get())) {
+                if (!mvcc && locking_) {
+                    // SS2PL：锁定命中行，拿到锁后重读重验证（等待锁期间行可能已被并发事务修改或删除）
+                    if (lock_x_) {
+                        context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid_, fh_->GetFd());
+                    } else {
+                        context_->lock_mgr_->lock_shared_on_record(context_->txn_, rid_, fh_->GetFd());
+                    }
+                    if (!fh_->is_record(rid_)) {
+                        scan_->next();
+                        continue;
+                    }
+                    rec = fh_->get_record(rid_, context_);
+                    if (!eval_conds(cols_, fed_conds_, rec.get())) {
+                        scan_->next();
+                        continue;
+                    }
+                }
                 if (ser_select) {
                     context_->txn_mgr_->ssi_record_read(tab_name_, rid_, context_->txn_);
                 }
@@ -250,5 +290,21 @@ class IndexScanExecutor : public AbstractExecutor {
             }
             scan_->next();
         }
+    }
+
+    // 是否为唯一索引全列等值点查（每个索引列都有静态等值条件绑定）
+    bool is_unique_point_query() const {
+        for (auto &col : index_meta_.cols) {
+            bool bound = false;
+            for (auto &cond : conds_) {
+                if (cond.is_rhs_val && cond.op == OP_EQ && cond.lhs_col.col_name == col.name &&
+                    cond.rhs_val.type == col.type) {
+                    bound = true;
+                    break;
+                }
+            }
+            if (!bound) return false;
+        }
+        return true;
     }
 };
