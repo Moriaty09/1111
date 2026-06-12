@@ -10,7 +10,9 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <atomic>
 #include <shared_mutex>
+#include <thread>
 
 #include "ix_defs.h"
 #include "transaction/transaction.h"
@@ -169,14 +171,46 @@ class IxIndexHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;                                    // 存储B+树的文件
     IxFileHdr* file_hdr_;                       // 存了root_page，但其初始化为2（第0页存FILE_HDR_PAGE，第1页存LEAF_HEADER_PAGE）
-    // 树级读写锁：查找/扫描/区间定位取shared（只读下降，读读并行），插入/删除取unique
+    // 树级读写锁：查找/扫描/区间定位取shared（只读下降，读读并行），插入/删除取unique。
+    // tree_writers_waiting_用于写者优先：pthread_rwlock默认读者优先，高并发短读流
+    // 会把insert_entry饿死（曾在16线程TPC-C观测到60s+写者饥饿），读者入锁前为等待写者让路
     mutable std::shared_mutex root_latch_;
+    mutable std::atomic<int> tree_writers_waiting_{0};
+
+    struct TreeWriteGuard {
+        IxIndexHandle const *h;
+        std::unique_lock<std::shared_mutex> lk;
+        explicit TreeWriteGuard(const IxIndexHandle *h_) : h(h_) {
+            h->tree_writers_waiting_.fetch_add(1, std::memory_order_relaxed);
+            lk = std::unique_lock<std::shared_mutex>(h->root_latch_);
+            h->tree_writers_waiting_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    };
+    struct TreeReadGuard {
+        std::shared_lock<std::shared_mutex> lk;
+        explicit TreeReadGuard(const IxIndexHandle *h) {
+            // 有界让路：写者等待时读者退避，但最多让路有限轮——
+            // 无界自旋在计数异常残留/调度异常时会变成全体读者活锁
+            for (int spin = 0;
+                 h->tree_writers_waiting_.load(std::memory_order_relaxed) > 0 && spin < 2000; ++spin) {
+                std::this_thread::yield();
+            }
+            lk = std::shared_lock<std::shared_mutex>(h->root_latch_);
+        }
+    };
 
    public:
     IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd);
 
     // for search
     bool get_value(const char *key, std::vector<Rid> *result, Transaction *transaction);
+
+    // 区间快照收集：在单次树级共享闩内完成上下界定位与整个区间的rid收集。
+    // 区间扫描若按Iid迭代器逐步推进，步与步之间树可能被并发插删改形（条目memmove/分裂），
+    // 迭代器会静默跳行或落到失效槽位——快照式收集从根上消除该问题；
+    // 行级正确性由调用方对每个rid做存在性重验证+谓词重判+行锁保证
+    void range_scan_collect(const char *lower_key, bool lower_strict,
+                            const char *upper_key, bool upper_strict, std::vector<Rid> *out);
 
     std::pair<IxNodeHandle *, bool> find_leaf_page(const char *key, Operation operation, Transaction *transaction,
                                                  bool find_first = false);

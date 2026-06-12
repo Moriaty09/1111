@@ -226,6 +226,44 @@ bool LockManager::lock_exclusive_on_record(Transaction* txn, const Rid& rid, int
     return acquire(txn, LockDataId(tab_fd, rid, LockDataType::RECORD), LockMode::EXLUCSIVE);
 }
 
+bool LockManager::try_lock_exclusive_on_record(Transaction* txn, const Rid& rid, int tab_fd) {
+    txn_id_t my_id = txn->get_transaction_id();
+    if (txn->get_state() == TransactionState::DEFAULT) {
+        txn->set_state(TransactionState::GROWING);
+    }
+    LockDataId id(tab_fd, rid, LockDataType::RECORD);
+    Shard& sh = shard_for(id);
+    std::lock_guard<std::mutex> lk(sh.mtx);
+    auto it = sh.table.find(id);
+    if (it == sh.table.end()) {
+        LockRequestQueue& q = sh.table[id];
+        q.request_queue_.emplace_back(my_id, LockMode::EXLUCSIVE);
+        q.request_queue_.back().granted_ = true;
+        txn->get_lock_set()->insert(id);
+        return true;
+    }
+    LockRequestQueue& q = it->second;
+    // 仅本事务的请求时可立即授予/升级；存在任何其他事务的请求则放弃
+    for (auto& r : q.request_queue_) {
+        if (r.txn_id_ != my_id) {
+            return false;
+        }
+    }
+    if (q.upgrading_ != INVALID_TXN_ID && q.upgrading_ != my_id) {
+        return false;
+    }
+    for (auto& r : q.request_queue_) {
+        if (r.txn_id_ == my_id && r.granted_) {
+            r.lock_mode_ = lub(r.lock_mode_, LockMode::EXLUCSIVE);
+            return true;
+        }
+    }
+    q.request_queue_.emplace_back(my_id, LockMode::EXLUCSIVE);
+    q.request_queue_.back().granted_ = true;
+    txn->get_lock_set()->insert(id);
+    return true;
+}
+
 bool LockManager::lock_shared_on_table(Transaction* txn, int tab_fd) {
     return acquire(txn, LockDataId(tab_fd, LockDataType::TABLE), LockMode::SHARED);
 }

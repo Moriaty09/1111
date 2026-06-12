@@ -64,6 +64,11 @@ public:
 
     bool lock_exclusive_on_record(Transaction* txn, const Rid& rid, int tab_fd);
 
+    // 非阻塞获取行X锁：立即可授予（队列空或仅本事务持有）才成功。
+    // 供持有结构锁（如RmFileHandle::alloc_latch_）的调用方使用，避免锁内等待形成
+    // 互斥锁参与的死锁环（等待图无法检测）
+    bool try_lock_exclusive_on_record(Transaction* txn, const Rid& rid, int tab_fd);
+
     bool lock_shared_on_table(Transaction* txn, int tab_fd);
 
     bool lock_exclusive_on_table(Transaction* txn, int tab_fd);

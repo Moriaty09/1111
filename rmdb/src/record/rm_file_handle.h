@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <mutex>
+
 #include <assert.h>
 
 #include <memory>
@@ -49,6 +51,7 @@ class RmFileHandle {
     DiskManager *disk_manager_;
     BufferPoolManager *buffer_pool_manager_;
     int fd_;        // 打开文件后产生的文件句柄
+    std::mutex alloc_latch_;  // 槽位分配互斥：保护bitmap/页头/first_free_page链（insert与delete的结构性修改）
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
 
    public:
@@ -80,6 +83,8 @@ class RmFileHandle {
     void insert_record(const Rid &rid, char *buf);
 
     void delete_record(const Rid &rid, Context *context);
+
+    void free_slot(const Rid &rid);  // 释放延迟删除的槽位（删除事务提交时调用）
 
     void update_record(const Rid &rid, char *buf, Context *context);
 

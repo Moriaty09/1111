@@ -106,6 +106,16 @@ class Transaction {
 
     inline std::shared_ptr<std::unordered_set<LockDataId>> get_lock_set() { return lock_set_; }
 
+    // 延迟删除（ghost record）簿记：本事务删除但槽位未释放的行，自己的后续扫描跳过；
+    // 其他事务经行锁阻塞+重验证天然正确，无需此集合
+    inline void add_ghost(int fd, const Rid &rid) {
+        ghost_rids_.insert(LockDataId(fd, rid, LockDataType::RECORD).Get());
+    }
+    inline bool is_ghost(int fd, const Rid &rid) {
+        return !ghost_rids_.empty() && ghost_rids_.count(LockDataId(fd, rid, LockDataType::RECORD).Get()) > 0;
+    }
+    inline void clear_ghosts() { ghost_rids_.clear(); }
+
     inline timestamp_t get_read_ts() const { return read_ts_; }
     inline timestamp_t get_commit_ts() const { return commit_ts_; }
 
@@ -144,6 +154,7 @@ class Transaction {
 
     std::shared_ptr<std::deque<WriteRecord *>> write_set_;  // 事务包含的所有写操作
     std::shared_ptr<std::unordered_set<LockDataId>> lock_set_;  // 事务申请的所有锁
+    std::unordered_set<int64_t> ghost_rids_;  // 本事务延迟删除的行（LockDataId编码）
     std::shared_ptr<std::deque<Page*>> index_latch_page_set_;          // 维护事务执行过程中加锁的索引页面
     std::shared_ptr<std::deque<Page*>> index_deleted_page_set_;    // 维护事务执行过程中删除的索引页面
 

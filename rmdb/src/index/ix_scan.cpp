@@ -12,7 +12,7 @@ See the Mulan PSL v2 for more details. */
 
 void IxScan::next() {
     // 树级共享锁：与插入/删除（独占）互斥，防止读到正在被memmove的结点内容
-    std::shared_lock lock{ih_->root_latch_};
+    IxIndexHandle::TreeReadGuard lock(ih_);
     assert(!is_end());
     // 栈上构造结点句柄，免每行一对new/delete
     Page *page = bpm_->fetch_page(PageId{ih_->fd_, iid_.page_no});

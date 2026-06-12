@@ -131,6 +131,10 @@ class SeqScanExecutor : public AbstractExecutor {
         bool ser_select = is_ser_select();
         while (!scan_->is_end()) {
             rid_ = scan_->rid();
+            if (locking_ && context_->txn_->is_ghost(fh_->GetFd(), rid_)) {
+                scan_->next();  // 本事务延迟删除的幽灵行
+                continue;
+            }
             if (!fh_->get_record_into(rid_, &scan_buf_)) {
                 scan_->next();
                 continue;

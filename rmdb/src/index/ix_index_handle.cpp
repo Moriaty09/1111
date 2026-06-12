@@ -219,7 +219,7 @@ std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, O
  * @return bool 返回目标键值对是否存在
  */
 bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transaction *transaction) {
-    std::shared_lock lock{root_latch_};
+    TreeReadGuard lock(this);
     // 1. 获取目标key值所在的叶子结点
     auto leaf_pair = find_leaf_page(key, Operation::FIND, transaction);
     IxNodeHandle *leaf = leaf_pair.first;
@@ -333,7 +333,7 @@ void IxIndexHandle::insert_into_parent(IxNodeHandle *old_node, const char *key, 
  * @return page_id_t 插入到的叶结点的page_no
  */
 page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transaction *transaction) {
-    std::scoped_lock lock{root_latch_};
+    TreeWriteGuard lock(this);
     // 1. 查找key值应该插入到哪个叶子节点
     auto leaf_pair = find_leaf_page(key, Operation::INSERT, transaction);
     IxNodeHandle *leaf = leaf_pair.first;
@@ -369,7 +369,7 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
  * @param transaction 事务指针
  */
 bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
-    std::scoped_lock lock{root_latch_};
+    TreeWriteGuard lock(this);
     // 1. 获取该键值对所在的叶子结点
     auto leaf_pair = find_leaf_page(key, Operation::DELETE, transaction);
     IxNodeHandle *leaf = leaf_pair.first;
@@ -569,7 +569,7 @@ bool IxIndexHandle::coalesce(IxNodeHandle **neighbor_node, IxNodeHandle **node, 
  * @note iid和rid存的不是一个东西，rid是上层传过来的记录位置，iid是索引内部生成的索引槽位置
  */
 Rid IxIndexHandle::get_rid(const Iid &iid) const {
-    std::shared_lock lock{root_latch_};
+    TreeReadGuard lock(this);
     // 栈上构造结点句柄，免每行一对new/delete
     Page *page = buffer_pool_manager_->fetch_page(PageId{fd_, iid.page_no});
     IxNodeHandle node(file_hdr_, page);
@@ -590,8 +590,54 @@ Rid IxIndexHandle::get_rid(const Iid &iid) const {
  * @note 上层传入的key本来是int类型，通过(const char *)&key进行了转换
  * 可用*(int *)key转换回去
  */
+/**
+ * 在一次树级共享闩内定位[lower,upper)区间并收集全部rid（见头文件说明）
+ */
+void IxIndexHandle::range_scan_collect(const char *lower_key, bool lower_strict,
+                                       const char *upper_key, bool upper_strict, std::vector<Rid> *out) {
+    TreeReadGuard lock(this);
+    auto locate = [&](const char *key, bool skip_equal) -> Iid {
+        auto leaf_pair = find_leaf_page(key, Operation::FIND, nullptr);
+        IxNodeHandle *leaf = leaf_pair.first;
+        int pos = leaf->lower_bound(key);
+        if (skip_equal) {
+            while (pos < leaf->get_size() &&
+                   ix_compare(leaf->get_key(pos), key, file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
+                pos++;
+            }
+        }
+        Iid iid;
+        if (pos == leaf->get_size() && leaf->get_page_no() != file_hdr_->last_leaf_) {
+            iid = {.page_no = leaf->get_next_leaf(), .slot_no = 0};
+        } else {
+            iid = {.page_no = leaf->get_page_no(), .slot_no = pos};
+        }
+        buffer_pool_manager_->unpin_page(leaf->get_page_id(), false);
+        delete leaf;
+        return iid;
+    };
+    Iid begin = locate(lower_key, lower_strict);
+    Iid end = locate(upper_key, !upper_strict);
+    Iid cur = begin;
+    while (!(cur.page_no == end.page_no && cur.slot_no == end.slot_no)) {
+        Page *page = buffer_pool_manager_->fetch_page(PageId{fd_, cur.page_no});
+        IxNodeHandle node(file_hdr_, page);
+        int upto = (cur.page_no == end.page_no) ? end.slot_no : node.get_size();
+        for (int s = cur.slot_no; s < upto; ++s) {
+            out->push_back(*node.get_rid(s));
+        }
+        bool last = (cur.page_no == end.page_no) || (cur.page_no == file_hdr_->last_leaf_);
+        page_id_t next = node.get_next_leaf();
+        buffer_pool_manager_->unpin_page(node.get_page_id(), false);
+        if (last) {
+            break;
+        }
+        cur = {.page_no = next, .slot_no = 0};
+    }
+}
+
 Iid IxIndexHandle::lower_bound(const char *key) {
-    std::shared_lock lock{root_latch_};
+    TreeReadGuard lock(this);
     auto leaf_pair = find_leaf_page(key, Operation::FIND, nullptr);
     IxNodeHandle *leaf = leaf_pair.first;
     int pos = leaf->lower_bound(key);
@@ -614,7 +660,7 @@ Iid IxIndexHandle::lower_bound(const char *key) {
  * @return Iid
  */
 Iid IxIndexHandle::upper_bound(const char *key) {
-    std::shared_lock lock{root_latch_};
+    TreeReadGuard lock(this);
     auto leaf_pair = find_leaf_page(key, Operation::FIND, nullptr);
     IxNodeHandle *leaf = leaf_pair.first;
     // 叶子内第一个大于key的位置（叶子内的upper_bound范围应从0开始，这里用lower_bound跳过等于key的项）

@@ -32,7 +32,9 @@ class IndexScanExecutor : public AbstractExecutor {
     IndexMeta index_meta_;                      // index scan涉及到的索引元数据
 
     Rid rid_;
-    std::unique_ptr<RecScan> scan_;
+    std::vector<Rid> rids_;   // beginTuple时在单次树闩内快照收集的区间rid（见range_scan_collect）
+    size_t pos_ = 0;          // rids_中的当前位置
+    bool ended_ = false;
     std::unique_ptr<RmRecord> cur_rec_;  // 当前位置的（MVCC可见版本）记录
     RmRecord scan_buf_;                  // 扫描复用缓冲（get_record_into目标，免每行堆分配）
 
@@ -165,18 +167,19 @@ class IndexScanExecutor : public AbstractExecutor {
                 offset += col.len;
             }
         }
-        // 扫描区间：[begin, end)
-        Iid begin = lower_strict ? ih->upper_bound(lower_key.data()) : ih->lower_bound(lower_key.data());
-        Iid end = upper_strict ? ih->lower_bound(upper_key.data()) : ih->upper_bound(upper_key.data());
-        scan_ = std::make_unique<IxScan>(ih, begin, end, sm_manager_->get_bpm());
+        // 扫描区间：[begin, end)，单次树闩内快照收集（杜绝迭代器在并发树变形下漂移）
+        rids_.clear();
+        pos_ = 0;
+        ended_ = false;
+        ih->range_scan_collect(lower_key.data(), lower_strict, upper_key.data(), upper_strict, &rids_);
         find_next_match();
     }
 
     void nextTuple() override {
-        if (scan_->is_end()) {
+        if (ended_) {
             return;
         }
-        scan_->next();
+        pos_++;
         find_next_match();
     }
 
@@ -187,7 +190,7 @@ class IndexScanExecutor : public AbstractExecutor {
         return fh_->get_record(rid_, context_);
     }
 
-    bool is_end() const override { return scan_->is_end(); }
+    bool is_end() const override { return ended_; }
 
     size_t tupleLen() const override { return len_; }
 
@@ -254,10 +257,14 @@ class IndexScanExecutor : public AbstractExecutor {
     void find_next_match() {
         bool mvcc = is_mvcc();
         bool ser_select = is_ser_select();
-        while (!scan_->is_end()) {
-            rid_ = scan_->rid();
+        while (pos_ < rids_.size()) {
+            rid_ = rids_[pos_];
+            if (locking_ && context_->txn_->is_ghost(fh_->GetFd(), rid_)) {
+                pos_++;  // 本事务延迟删除的幽灵行
+                continue;
+            }
             if (!fh_->get_record_into(rid_, &scan_buf_)) {
-                scan_->next();
+                pos_++;  // 快照后被并发事务删除并释放的行
                 continue;
             }
             scanned_rows_++;
@@ -267,7 +274,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 }
                 auto visible = context_->txn_mgr_->mvcc_resolve(tab_name_, rid_, &scan_buf_, context_->txn_);
                 if (visible == nullptr) {
-                    scan_->next();
+                    pos_++;
                     continue;
                 }
                 auto rec = std::make_unique<RmRecord>(visible->size, visible->data);
@@ -277,9 +284,9 @@ class IndexScanExecutor : public AbstractExecutor {
                     }
                     cur_rec_ = std::move(rec);
                     emitted_rows_++;
-                    break;
+                    return;
                 }
-                scan_->next();
+                pos_++;
                 continue;
             }
             if (use_bound_conds_ ? eval_bound(&scan_buf_) : eval_conds(cols_, fed_conds_, &scan_buf_)) {
@@ -291,20 +298,21 @@ class IndexScanExecutor : public AbstractExecutor {
                         context_->lock_mgr_->lock_shared_on_record(context_->txn_, rid_, fh_->GetFd());
                     }
                     if (!fh_->get_record_into(rid_, &scan_buf_)) {
-                        scan_->next();
+                        pos_++;
                         continue;
                     }
                     if (!(use_bound_conds_ ? eval_bound(&scan_buf_) : eval_conds(cols_, fed_conds_, &scan_buf_))) {
-                        scan_->next();
+                        pos_++;
                         continue;
                     }
                 }
                 cur_rec_ = std::make_unique<RmRecord>(scan_buf_);
                 emitted_rows_++;
-                break;
+                return;
             }
-            scan_->next();
+            pos_++;
         }
+        ended_ = true;
     }
 
     // 是否为唯一索引全列等值点查（每个索引列都有静态等值条件绑定）

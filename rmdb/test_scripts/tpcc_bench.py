@@ -209,7 +209,13 @@ def txn_delivery(c, rnd):
     r = sql(c, 'select o_c_id from orders where o_w_id = %d and o_d_id = %d and o_id = %d;' % (w, d, o_id))
     if 'abort' in r:
         STATS.add_abort(); return
-    cid = int(rows_of(r)[0][0])
+    rs = rows_of(r)
+    if not rs:
+        # 不应发生（new_orders行存在则orders行必已提交）；防御性按异常记录
+        STATS.add_error('delivery: orders row missing for o_id=%d (w=%d,d=%d)' % (o_id, w, d))
+        sql(c, 'abort;')
+        return
+    cid = int(rs[0][0])
     r = sql(c, 'select sum(ol_amount) as amt from order_line where ol_w_id = %d and ol_d_id = %d and ol_o_id = %d;'
             % (w, d, o_id))
     if 'abort' in r:

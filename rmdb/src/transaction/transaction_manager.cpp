@@ -406,27 +406,46 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         mvcc_commit_versions(txn, commit_ts);
         // SER事务的读写集与rw边保留，供其他并发事务做危险结构检测
     }
-    // 1. 如果存在未提交的写操作，提交所有的写操作（清空写集）
+    // 1. 如果存在未提交的写操作，提交所有的写操作（清空写集），收集延迟删除的槽位
     auto write_set = txn->get_write_set();
+    std::vector<std::pair<RmFileHandle *, Rid>> ghost_slots;
     while (!write_set->empty()) {
-        delete write_set->back();
+        WriteRecord *wr = write_set->back();
+        if (wr->GetWriteType() == WType::DELETE_TUPLE && !txn->is_mvcc()) {
+            auto fh_it = sm_manager_->fhs_.find(wr->GetTableName());
+            if (fh_it != sm_manager_->fhs_.end()) {
+                ghost_slots.emplace_back(fh_it->second.get(), wr->GetRid());
+            }
+        }
+        delete wr;
         write_set->pop_back();
     }
-    // 2. 释放所有锁
-    auto lock_set = txn->get_lock_set();
-    for (auto &lock_data_id : *lock_set) {
-        lock_manager_->unlock(txn, lock_data_id);
-    }
-    // 3. 释放事务相关资源，eg.锁集
-    lock_set->clear();
-    // 4. 把事务日志刷入磁盘中（只对写过日志的事务记录commit并刷盘）
+    // 2. 把事务日志刷入磁盘中（只对写过日志的事务记录commit并刷盘）。
+    // 必须先于锁释放：放锁后其他事务立即可读本事务的写，若其先于本事务把
+    // 自己的commit日志刷下而崩溃恰好截断在两者之间，会出现"依赖未提交数据的已提交事务"
     if (log_manager != nullptr && txn->get_prev_lsn() != INVALID_LSN) {
         CommitLogRecord commit_log(txn->get_transaction_id());
         commit_log.prev_lsn_ = txn->get_prev_lsn();
         txn->set_prev_lsn(log_manager->add_log_to_buffer(&commit_log));
         log_manager->group_commit_flush(txn->get_prev_lsn());
     }
+    // 3. 释放延迟删除的槽位，然后立刻释放所有锁。
+    // 顺序约束（两侧都不能换）：
+    // - free必须在unlock之前：等在该行X锁上的读者醒来重验证时槽位必须已空，否则会读到
+    //   已提交删除的残留字节；
+    // - free必须在组提交刷盘之后、紧贴unlock：槽位空出后插入者可能立即选中它并在
+    //   alloc_latch_内等待该行X锁，这个等待窗口必须是微秒级（曾因free与unlock之间
+    //   隔着组提交等待，插入者持alloc_latch_吃满锁超时形成全表插入车队）
+    auto lock_set = txn->get_lock_set();
+    for (auto &gs : ghost_slots) {
+        gs.first->free_slot(gs.second);
+    }
+    for (auto &lock_data_id : *lock_set) {
+        lock_manager_->unlock(txn, lock_data_id);
+    }
+    lock_set->clear();
     // 5. 更新事务状态
+    txn->clear_ghosts();
     txn->set_state(TransactionState::COMMITTED);
     active_txns_.fetch_sub(1);
 }
@@ -472,6 +491,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         log_manager->group_commit_flush(txn->get_prev_lsn());
     }
     // 5. 更新事务状态
+    txn->clear_ghosts();
     txn->set_state(TransactionState::ABORTED);
     active_txns_.fetch_sub(1);
 }
@@ -498,7 +518,9 @@ void TransactionManager::rollback_write_record(WriteRecord* write_record, Contex
 
     switch (write_record->GetWriteType()) {
         case WType::INSERT_TUPLE: {
-            // 回滚插入：删除索引条目和记录
+            // 回滚插入：删除索引条目和记录。
+            // 必须走free_slot立即物理释放——若走delete_record会被记为本事务的延迟删除
+            // （ghost），而abort后无提交时点来释放槽位，行会永久残留
             auto rec = fh->get_record(rid, context);
             for (auto &index : tab.indexes) {
                 auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
@@ -506,7 +528,7 @@ void TransactionManager::rollback_write_record(WriteRecord* write_record, Contex
                 build_key(index, rec->data, key.data());
                 ih->delete_entry(key.data(), context->txn_);
             }
-            fh->delete_record(rid, context);
+            fh->free_slot(rid);
             break;
         }
         case WType::DELETE_TUPLE: {

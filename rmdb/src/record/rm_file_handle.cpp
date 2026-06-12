@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "rm_file_handle.h"
 
+#include "common/context.h"
+
 /**
  * @description: 获取当前表中记录号为rid的记录
  * @param {Rid&} rid 记录号，指定记录的位置
@@ -60,10 +62,41 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
  * @return {Rid} 插入的记录的记录号（位置）
  */
 Rid RmFileHandle::insert_record(char* buf, Context* context) {
+    // 槽位分配涉及bitmap扫描+页头+first_free_page链的非原子修改，必须互斥
+    // （并发insert曾出现两线程取得同一槽互相覆盖，见tpcc_bench N=16一致性检验）
+    std::lock_guard<std::mutex> alloc_lock(alloc_latch_);
+    bool locking = context != nullptr && context->lock_mgr_ != nullptr && context->txn_ != nullptr &&
+                   !context->txn_->is_mvcc();
     // 1. 获取当前未满的page handle
     RmPageHandle page_handle = create_page_handle();
-    // 2. 在page handle中找到空闲slot位置
-    int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
+    // 2. 在page handle中找到空闲slot位置。
+    // SS2PL：必须在置bitmap（行对扫描可见）之前持有该rid的X锁，消除"插入可见但未上锁"
+    // 的窗口（并发聚合扫描曾借此读到未提交插入）。但持alloc_latch_期间绝不能阻塞等锁：
+    // 刚被延迟释放的槽位其行X锁可能仍由提交/中止中的事务持有，而中止者回滚时又要拿
+    // alloc_latch_，阻塞等待会构成互斥锁参与的死锁环——因此只try-lock，锁不到就换下一个
+    // 空闲槽，整页都锁不到则直接开新页（新页槽位必然无锁）
+    int slot_no = -1;
+    for (int cand = Bitmap::next_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page, -1);
+         cand < file_hdr_.num_records_per_page;
+         cand = Bitmap::next_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page, cand)) {
+        if (!locking || context->lock_mgr_->try_lock_exclusive_on_record(
+                            context->txn_, Rid{page_handle.page->get_page_id().page_no, cand}, fd_)) {
+            slot_no = cand;
+            break;
+        }
+    }
+    if (slot_no < 0) {
+        // 本页空闲槽全部被未决事务锁定：换新页，并把旧页挂回空闲链避免其剩余槽位孤儿化
+        page_id_t prev_free_page = page_handle.page->get_page_id().page_no;
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        page_handle = create_new_page_handle();
+        page_handle.page_hdr->next_free_page_no = prev_free_page;
+        slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
+        if (locking) {
+            context->lock_mgr_->try_lock_exclusive_on_record(
+                context->txn_, Rid{page_handle.page->get_page_id().page_no, slot_no}, fd_);
+        }
+    }
     if (slot_no >= file_hdr_.num_records_per_page) {
         buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
         throw InternalError("RmFileHandle::insert_record Error: no free slot in free page");
@@ -88,6 +121,7 @@ Rid RmFileHandle::insert_record(char* buf, Context* context) {
  * @param {char*} buf 要插入记录的数据
  */
 void RmFileHandle::insert_record(const Rid& rid, char* buf) {
+    std::lock_guard<std::mutex> alloc_lock(alloc_latch_);
     // 在指定位置插入记录，主要用于事务回滚和故障恢复
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
@@ -108,13 +142,37 @@ void RmFileHandle::insert_record(const Rid& rid, char* buf) {
  * @param {Context*} context
  */
 void RmFileHandle::delete_record(const Rid& rid, Context* context) {
-    // 1. 获取指定记录所在的page handle
+    // SS2PL事务路径：延迟释放（ghost record）——执行期只校验存在性，
+    // 槽位到删除事务提交时才由free_slot真正释放。
+    // 若执行期立即清bitmap，并发插入会取走该槽：删除者尚持有该rid的行锁导致插入者
+    // 假阻塞/误中止；删除者若回滚还会把旧行写回同一槽覆盖新插入（双重灾难）。
+    // 非事务上下文（恢复redo等）保持立即释放
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr &&
+        !context->txn_->is_mvcc()) {
+        std::lock_guard<std::mutex> alloc_lock(alloc_latch_);
+        RmPageHandle page_handle = fetch_page_handle(rid.page_no);
+        bool ok = Bitmap::is_set(page_handle.bitmap, rid.slot_no);
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        if (!ok) {
+            throw RecordNotFoundError(rid.page_no, rid.slot_no);
+        }
+        context->txn_->add_ghost(fd_, rid);
+        return;
+    }
+    free_slot(rid);
+}
+
+/**
+ * @description: 真正释放一个槽位（清bitmap+维护页头与空闲页链）。
+ * 幂等：槽位已空时直接返回
+ */
+void RmFileHandle::free_slot(const Rid& rid) {
+    std::lock_guard<std::mutex> alloc_lock(alloc_latch_);
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
         buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
-        throw RecordNotFoundError(rid.page_no, rid.slot_no);
+        return;
     }
-    // 2. 更新page_handle.page_hdr中的数据结构
     bool was_full = (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page);
     Bitmap::reset(page_handle.bitmap, rid.slot_no);
     page_handle.page_hdr->num_records--;
