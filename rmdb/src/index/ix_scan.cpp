@@ -14,18 +14,19 @@ void IxScan::next() {
     // 树级共享锁：与插入/删除（独占）互斥，防止读到正在被memmove的结点内容
     std::shared_lock lock{ih_->root_latch_};
     assert(!is_end());
-    IxNodeHandle *node = ih_->fetch_node(iid_.page_no);
-    assert(node->is_leaf_page());
-    assert(iid_.slot_no < node->get_size());
+    // 栈上构造结点句柄，免每行一对new/delete
+    Page *page = bpm_->fetch_page(PageId{ih_->fd_, iid_.page_no});
+    IxNodeHandle node(ih_->file_hdr_, page);
+    assert(node.is_leaf_page());
+    assert(iid_.slot_no < node.get_size());
     // increment slot no
     iid_.slot_no++;
-    if (iid_.page_no != ih_->file_hdr_->last_leaf_ && iid_.slot_no == node->get_size()) {
+    if (iid_.page_no != ih_->file_hdr_->last_leaf_ && iid_.slot_no == node.get_size()) {
         // go to next leaf
         iid_.slot_no = 0;
-        iid_.page_no = node->get_next_leaf();
+        iid_.page_no = node.get_next_leaf();
     }
-    bpm_->unpin_page(node->get_page_id(), false);
-    delete node;
+    bpm_->unpin_page(node.get_page_id(), false);
 }
 
 Rid IxScan::rid() const {

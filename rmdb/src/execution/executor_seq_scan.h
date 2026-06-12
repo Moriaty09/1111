@@ -53,6 +53,7 @@ class SeqScanExecutor : public AbstractExecutor {
                    context_->txn_->get_isolation_level() != IsolationLevel::READ_UNCOMMITTED;
 
         fed_conds_ = conds_;
+        bind_conds(cols_, fed_conds_);
     }
 
     void beginTuple() override {
@@ -142,7 +143,7 @@ class SeqScanExecutor : public AbstractExecutor {
                 }
                 rec = std::make_unique<RmRecord>(visible->size, visible->data);
             }
-            if (eval_conds(cols_, fed_conds_, rec.get())) {
+            if (use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get())) {
                 if (!mvcc && locking_ && row_locking_) {
                     // SS2PL：锁定命中行（DML收集扫描直接X，读S），拿到锁后重读重验证
                     //（等待锁期间行可能已被并发事务修改或删除）
@@ -156,7 +157,7 @@ class SeqScanExecutor : public AbstractExecutor {
                         continue;
                     }
                     rec = fh_->get_record(rid_, context_);
-                    if (!eval_conds(cols_, fed_conds_, rec.get())) {
+                    if (!(use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get()))) {
                         scan_->next();
                         continue;
                     }

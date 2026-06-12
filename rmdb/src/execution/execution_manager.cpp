@@ -19,6 +19,8 @@ See the Mulan PSL v2 for more details. */
 #include "executor_projection.h"
 #include "executor_seq_scan.h"
 #include "executor_update.h"
+#include "common/output_file.h"
+#include "common/plan_cache.h"
 #include "explain_printer.h"
 #include "index/ix.h"
 #include "record_printer.h"
@@ -49,6 +51,8 @@ const char *help_info = "Supported SQL syntax:\n"
 
 // 主要负责执行DDL语句
 void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
+    // 任何DDL使全部连接的计划缓存失效（表结构/索引选择可能改变）
+    PlanCache::bump_ddl_version();
     if (auto x = std::dynamic_pointer_cast<DDLPlan>(plan)) {
         switch(x->tag) {
             case T_CreateTable:
@@ -186,14 +190,15 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     rec_printer.print_separator(context);
     rec_printer.print_record(captions, context);
     rec_printer.print_separator(context);
-    // print header into file
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "|";
-    for(int i = 0; i < captions.size(); ++i) {
-        outfile << " " << captions[i] << " |";
+    // print header into file（语句级累积，结束时单次写入持久流）
+    std::string out_buf;
+    out_buf += "|";
+    for(size_t i = 0; i < captions.size(); ++i) {
+        out_buf += " ";
+        out_buf += captions[i];
+        out_buf += " |";
     }
-    outfile << "\n";
+    out_buf += "\n";
 
     // Print records
     size_t num_rec = 0;
@@ -224,14 +229,16 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         // print record into buffer
         rec_printer.print_record(columns, context);
         // print record into file
-        outfile << "|";
-        for(int i = 0; i < columns.size(); ++i) {
-            outfile << " " << columns[i] << " |";
+        out_buf += "|";
+        for(size_t i = 0; i < columns.size(); ++i) {
+            out_buf += " ";
+            out_buf += columns[i];
+            out_buf += " |";
         }
-        outfile << "\n";
+        out_buf += "\n";
         num_rec++;
     }
-    outfile.close();
+    OutputFile::write(out_buf);
     // Print footer into buffer
     rec_printer.print_separator(context);
     // Print record count into buffer
@@ -268,8 +275,5 @@ void QlManager::explain_select(std::unique_ptr<AbstractExecutor> executorTreeRoo
     memcpy(context->data_send_ + *(context->offset_), text.c_str(), text.length());
     *(context->offset_) += text.length();
     // 输出到output.txt
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << text;
-    outfile.close();
+    OutputFile::write(text);
 }

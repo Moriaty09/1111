@@ -43,7 +43,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         cols_.insert(cols_.end(), right_cols.begin(), right_cols.end());
         isend = false;
         fed_conds_ = std::move(conds);
-
+        bind_conds(cols_, fed_conds_);
     }
 
     void beginTuple() override {
@@ -100,7 +100,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
             auto rec = std::make_unique<RmRecord>(len_);
             memcpy(rec->data, left_rec_->data, left_->tupleLen());
             memcpy(rec->data + left_->tupleLen(), right_rec->data, right_->tupleLen());
-            if (fed_conds_.empty() || eval_conds(cols_, fed_conds_, rec.get())) {
+            if (fed_conds_.empty() || (use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get()))) {
                 current_ = std::move(rec);
                 emitted_rows_++;
                 return;

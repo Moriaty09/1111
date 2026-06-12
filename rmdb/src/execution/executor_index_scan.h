@@ -69,6 +69,7 @@ class IndexScanExecutor : public AbstractExecutor {
             }
         }
         fed_conds_ = conds_;
+        bind_conds(cols_, fed_conds_);
 
         lock_hint_ = lock_hint;
         locking_ = context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
@@ -218,6 +219,7 @@ class IndexScanExecutor : public AbstractExecutor {
             cond.is_rhs_val = true;
             cond.rhs_val = val;
         }
+        bind_conds(cols_, fed_conds_);
     }
 
     Rid &rid() override { return rid_; }
@@ -265,7 +267,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 }
                 rec = std::make_unique<RmRecord>(visible->size, visible->data);
             }
-            if (eval_conds(cols_, fed_conds_, rec.get())) {
+            if (use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get())) {
                 if (!mvcc && locking_) {
                     // SS2PL：锁定命中行，拿到锁后重读重验证（等待锁期间行可能已被并发事务修改或删除）
                     if (lock_x_) {
@@ -278,7 +280,7 @@ class IndexScanExecutor : public AbstractExecutor {
                         continue;
                     }
                     rec = fh_->get_record(rid_, context_);
-                    if (!eval_conds(cols_, fed_conds_, rec.get())) {
+                    if (!(use_bound_conds_ ? eval_bound(rec.get()) : eval_conds(cols_, fed_conds_, rec.get()))) {
                         scan_->next();
                         continue;
                     }

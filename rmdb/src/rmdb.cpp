@@ -23,6 +23,8 @@ See the Mulan PSL v2 for more details. */
 #include "optimizer/planner.h"
 #include "portal.h"
 #include "analyze/analyze.h"
+#include "common/output_file.h"
+#include "common/plan_cache.h"
 
 #define SOCK_PORT 8765
 #define MAX_CONN_LIMIT 8
@@ -87,11 +89,12 @@ void *client_handler(void *sock_fd) {
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
 
+    // 连接私有的语句模板计划缓存（命中时跳过yyparse全局锁+analyze+plan）
+    PlanCache plan_cache;
+    // 上一条回复占用的data_send长度（含结尾nul），下一条语句只清这一段，免每语句8KB memset
+    int last_reply_len = BUFFER_LENGTH;
     while (true) {
-        std::cout << "Waiting for request..." << std::endl;
-        memset(data_recv, 0, BUFFER_LENGTH);
-
-        i_recvBytes = read(fd, data_recv, BUFFER_LENGTH);
+        i_recvBytes = read(fd, data_recv, BUFFER_LENGTH - 1);
 
         if (i_recvBytes == 0) {
             std::cout << "Maybe the client has closed" << std::endl;
@@ -101,8 +104,7 @@ void *client_handler(void *sock_fd) {
             std::cout << "Client read error!" << std::endl;
             break;
         }
-        
-        printf("i_recvBytes: %d \n ", i_recvBytes);
+        data_recv[i_recvBytes] = '\0';
 
         if (strcmp(data_recv, "exit") == 0) {
             std::cout << "Client exit." << std::endl;
@@ -113,51 +115,18 @@ void *client_handler(void *sock_fd) {
             exit(1);
         }
 
-        std::cout << "Read from client " << fd << ": " << data_recv << std::endl;
-
-        memset(data_send, '\0', BUFFER_LENGTH);
+        memset(data_send, '\0', std::min(last_reply_len + 1, BUFFER_LENGTH));
         offset = 0;
 
-        // 开启事务，初始化系统所需的上下文信息（包括事务对象指针、锁管理器指针、日志管理器指针、存放结果的buffer、记录结果长度的变量）
-        Context *context = new Context(lock_manager.get(), log_manager.get(), nullptr, data_send, &offset);
+        // 开启事务，初始化系统所需的上下文信息（栈上构造，免每语句堆分配）
+        Context ctx_obj(lock_manager.get(), log_manager.get(), nullptr, data_send, &offset);
+        Context *context = &ctx_obj;
         context->txn_mgr_ = txn_manager.get();
         SetTransaction(&txn_id, context, session_isolation);
 
-        // 全局锁只保护flex/bison的全局状态：锁内仅做yyparse并把parse_tree转移到局部，
-        // analyze/plan/execute全部在锁外并发执行
-        bool parse_ok;
-        std::shared_ptr<ast::TreeNode> parse_tree_local;
-        pthread_mutex_lock(buffer_mutex);
-        {
-            YY_BUFFER_STATE buf = yy_scan_string(data_recv);
-            parse_ok = (yyparse() == 0);
-            if (parse_ok) {
-                parse_tree_local = std::move(ast::parse_tree);
-            }
-            ast::parse_tree = nullptr;
-            yy_delete_buffer(buf);
-        }
-        pthread_mutex_unlock(buffer_mutex);
-
-        if (parse_ok && parse_tree_local != nullptr) {
-            // SET TRANSACTION ISOLATION LEVEL：会话级配置，直接在此处理
-            if (auto set_iso = std::dynamic_pointer_cast<ast::SetIsolationStmt>(parse_tree_local)) {
-                session_isolation = set_iso->serializable ? IsolationLevel::SERIALIZABLE
-                                                          : IsolationLevel::SNAPSHOT_ISOLATION;
-                if (write(fd, data_send, offset + 1) == -1) {
-                    break;
-                }
-                if (context->txn_->get_txn_mode() == false) {
-                    txn_manager->commit(context->txn_, context->log_mgr_);
-                }
-                continue;
-            }
+        // 执行计划并统一处理abort/failure两类出口
+        auto exec_plan = [&](const std::shared_ptr<Plan> &plan) {
             try {
-                // analyze and rewrite
-                std::shared_ptr<Query> query = analyze->do_analyze(parse_tree_local);
-                // 优化器
-                std::shared_ptr<Plan> plan = optimizer->plan_query(query, context);
-                // portal
                 std::shared_ptr<PortalStmt> portalStmt = portal->start(plan, context);
                 portal->run(portalStmt, ql_manager.get(), &txn_id, context);
                 portal->drop();
@@ -172,10 +141,7 @@ void *client_handler(void *sock_fd) {
                 txn_manager->abort(context->txn_, log_manager.get());
                 std::cout << e.GetInfo() << std::endl;
 
-                std::fstream outfile;
-                outfile.open("output.txt", std::ios::out | std::ios::app);
-                outfile << str;
-                outfile.close();
+                OutputFile::write(str);
             } catch (RMDBError &e) {
                 // 遇到异常，需要打印failure到output.txt文件中，并发异常信息返回给客户端
                 std::cerr << e.what() << std::endl;
@@ -186,10 +152,89 @@ void *client_handler(void *sock_fd) {
                 offset = e.get_msg_len() + 1;
 
                 // 将报错信息写入output.txt
-                std::fstream outfile;
-                outfile.open("output.txt",std::ios::out | std::ios::app);
-                outfile << "failure\n";
-                outfile.close();
+                OutputFile::write("failure\n");
+            }
+        };
+
+        // 计划缓存：指纹化并尝试命中（命中即跳过yyparse全局锁+analyze+plan）
+        bool executed = false;
+        std::vector<PlanCache::Token> pc_tokens;
+        std::string pc_tpl;
+        if (PlanCache::enabled()) {
+            pc_tpl = PlanCache::fingerprint(data_recv, pc_tokens);
+            if (!pc_tpl.empty()) {
+                if (PlanCache::Entry *entry = plan_cache.lookup(pc_tpl)) {
+                    if (PlanCache::refill(*entry, pc_tokens)) {
+                        exec_plan(entry->plan);
+                        executed = true;
+                    } else {
+                        plan_cache.erase(pc_tpl);  // 类型不符：废弃此项，走全量路径重建
+                    }
+                }
+            }
+        }
+
+        bool parse_ok = true;
+        if (!executed) {
+            // 全局锁只保护flex/bison的全局状态：锁内仅做yyparse并把parse_tree转移到局部，
+            // analyze/plan/execute全部在锁外并发执行
+            std::shared_ptr<ast::TreeNode> parse_tree_local;
+            pthread_mutex_lock(buffer_mutex);
+            {
+                YY_BUFFER_STATE buf = yy_scan_string(data_recv);
+                parse_ok = (yyparse() == 0);
+                if (parse_ok) {
+                    parse_tree_local = std::move(ast::parse_tree);
+                }
+                ast::parse_tree = nullptr;
+                yy_delete_buffer(buf);
+            }
+            pthread_mutex_unlock(buffer_mutex);
+
+            if (parse_ok && parse_tree_local != nullptr) {
+                // SET TRANSACTION ISOLATION LEVEL：会话级配置，直接在此处理
+                if (auto set_iso = std::dynamic_pointer_cast<ast::SetIsolationStmt>(parse_tree_local)) {
+                    session_isolation = set_iso->serializable ? IsolationLevel::SERIALIZABLE
+                                                              : IsolationLevel::SNAPSHOT_ISOLATION;
+                    last_reply_len = offset + 1;
+                    if (write(fd, data_send, offset + 1) == -1) {
+                        break;
+                    }
+                    if (context->txn_->get_txn_mode() == false) {
+                        txn_manager->commit(context->txn_, context->log_mgr_);
+                    }
+                    continue;
+                }
+                try {
+                    // analyze and rewrite
+                    std::shared_ptr<Query> query = analyze->do_analyze(parse_tree_local);
+                    // 优化器
+                    std::shared_ptr<Plan> plan = optimizer->plan_query(query, context);
+                    // 建缓存项：槽位收集成功且槽值与文本字面量逐位吻合才信任positional mapping
+                    if (PlanCache::enabled() && !pc_tpl.empty()) {
+                        std::vector<PlanCache::Slot> slots;
+                        if (PlanCache::collect_slots(plan, slots) && PlanCache::verify(slots, pc_tokens)) {
+                            plan_cache.insert(pc_tpl, plan, std::move(slots));
+                        }
+                    }
+                    exec_plan(plan);
+                } catch (TransactionAbortException &e) {
+                    // analyze/plan阶段的事务中止（理论不可达，防御）
+                    std::string str = "abort\n";
+                    memcpy(data_send, str.c_str(), str.length());
+                    data_send[str.length()] = '\0';
+                    offset = str.length();
+                    txn_manager->abort(context->txn_, log_manager.get());
+                    OutputFile::write(str);
+                } catch (RMDBError &e) {
+                    // analyze阶段的语义错误
+                    std::cerr << e.what() << std::endl;
+                    memcpy(data_send, e.what(), e.get_msg_len());
+                    data_send[e.get_msg_len()] = '\n';
+                    data_send[e.get_msg_len() + 1] = '\0';
+                    offset = e.get_msg_len() + 1;
+                    OutputFile::write("failure\n");
+                }
             }
         }
         if (!parse_ok) {
@@ -198,13 +243,11 @@ void *client_handler(void *sock_fd) {
             memcpy(data_send, err.c_str(), err.length());
             data_send[err.length()] = '\0';
             offset = err.length();
-            std::fstream outfile;
-            outfile.open("output.txt", std::ios::out | std::ios::app);
-            outfile << "failure\n";
-            outfile.close();
+            OutputFile::write("failure\n");
         }
         // future TODO: 格式化 sql_handler.result, 传给客户端
         // send result with fixed format, use protobuf in the future
+        last_reply_len = offset + 1;
         if (write(fd, data_send, offset + 1) == -1) {
             break;
         }

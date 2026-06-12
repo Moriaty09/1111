@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "sm_manager.h"
 
+#include "common/output_file.h"
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -145,9 +147,7 @@ void SmManager::close_db() {
  * @param {Context*} context 
  */
 void SmManager::show_tables(Context* context) {
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "| Tables |\n";
+    std::string out_buf = "| Tables |\n";
     RecordPrinter printer(1);
     printer.print_separator(context);
     printer.print_record({"Tables"}, context);
@@ -155,10 +155,10 @@ void SmManager::show_tables(Context* context) {
     for (auto &entry : db_.tabs_) {
         auto &tab = entry.second;
         printer.print_record({tab.name}, context);
-        outfile << "| " << tab.name << " |\n";
+        out_buf += "| " + tab.name + " |\n";
     }
     printer.print_separator(context);
-    outfile.close();
+    OutputFile::write(out_buf);
 }
 
 /**
@@ -168,8 +168,7 @@ void SmManager::show_tables(Context* context) {
  */
 void SmManager::show_index(const std::string& tab_name, Context* context) {
     TabMeta &tab = db_.get_table(tab_name);
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
+    std::string out_buf;
     RecordPrinter printer(3);
     for (auto &index : tab.indexes) {
         std::string cols_str = "(";
@@ -181,9 +180,9 @@ void SmManager::show_index(const std::string& tab_name, Context* context) {
         }
         cols_str += ")";
         printer.print_record({tab_name, "unique", cols_str}, context);
-        outfile << "| " << tab_name << " | unique | " << cols_str << " |\n";
+        out_buf += "| " + tab_name + " | unique | " + cols_str + " |\n";
     }
-    outfile.close();
+    OutputFile::write(out_buf);
 }
 
 /**

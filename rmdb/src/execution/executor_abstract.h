@@ -139,4 +139,78 @@ class AbstractExecutor {
         }
         return true;
     }
+
+    /* 构造期列绑定：把条件的列引用预解析为{offset,type,len}，
+     * 内循环求值只做指针算术+compare_value，不再做每行每条件的字符串查列 */
+    struct BoundCond {
+        int lhs_off;
+        ColType lhs_type;
+        int lhs_len;
+        CompOp op;
+        bool is_rhs_val;
+        const char *rhs_data;  // 值条件：指向Condition.rhs_val.raw（生命周期由持有conds的执行器保证）
+        ColType rhs_type;
+        int rhs_len;
+        int rhs_off;           // 列条件：右列在记录内的偏移
+    };
+    std::vector<BoundCond> bound_conds_;
+
+    bool use_bound_conds_ = false;  // 绑定失败（如INLJ feed前的跨表条件）时回退到eval_conds
+
+    void bind_conds(const std::vector<ColMeta> &rec_cols, const std::vector<Condition> &conds) {
+        bound_conds_.clear();
+        bound_conds_.reserve(conds.size());
+        use_bound_conds_ = false;
+        auto find_col = [&](const TabCol &target) {
+            return std::find_if(rec_cols.begin(), rec_cols.end(), [&](const ColMeta &col) {
+                return col.tab_name == target.tab_name && col.name == target.col_name;
+            });
+        };
+        for (auto &cond : conds) {
+            BoundCond b;
+            auto lhs = find_col(cond.lhs_col);
+            if (lhs == rec_cols.end()) {
+                bound_conds_.clear();
+                return;
+            }
+            b.lhs_off = lhs->offset;
+            b.lhs_type = lhs->type;
+            b.lhs_len = lhs->len;
+            b.op = cond.op;
+            b.is_rhs_val = cond.is_rhs_val;
+            if (cond.is_rhs_val) {
+                if (cond.rhs_val.raw == nullptr) {
+                    bound_conds_.clear();
+                    return;
+                }
+                b.rhs_data = cond.rhs_val.raw->data;
+                b.rhs_type = cond.rhs_val.type;
+                b.rhs_len = cond.rhs_val.raw->size;
+                b.rhs_off = 0;
+            } else {
+                auto rhs = find_col(cond.rhs_col);
+                if (rhs == rec_cols.end()) {
+                    bound_conds_.clear();
+                    return;
+                }
+                b.rhs_data = nullptr;
+                b.rhs_type = rhs->type;
+                b.rhs_len = rhs->len;
+                b.rhs_off = rhs->offset;
+            }
+            bound_conds_.push_back(b);
+        }
+        use_bound_conds_ = true;
+    }
+
+    bool eval_bound(const RmRecord *rec) const {
+        for (auto &b : bound_conds_) {
+            const char *rhs = b.is_rhs_val ? b.rhs_data : rec->data + b.rhs_off;
+            int cmp = compare_value(rec->data + b.lhs_off, b.lhs_type, b.lhs_len, rhs, b.rhs_type, b.rhs_len);
+            if (!op_satisfied(b.op, cmp)) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
