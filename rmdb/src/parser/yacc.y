@@ -11,6 +11,35 @@ void yyerror(YYLTYPE *locp, const char* s) {
 }
 
 using namespace ast;
+
+// 常量算术表达式折叠：int op int -> int，含 float -> float；非数值或除零返回 nullptr（由调用处触发语法错误）
+static std::shared_ptr<ast::Value> fold_arith(const std::shared_ptr<ast::Value> &a, int op,
+                                              const std::shared_ptr<ast::Value> &b) {
+    auto ai = std::dynamic_pointer_cast<ast::IntLit>(a);
+    auto af = std::dynamic_pointer_cast<ast::FloatLit>(a);
+    auto bi = std::dynamic_pointer_cast<ast::IntLit>(b);
+    auto bf = std::dynamic_pointer_cast<ast::FloatLit>(b);
+    if ((!ai && !af) || (!bi && !bf)) return nullptr;
+    if (ai && bi) {
+        int x = ai->val, y = bi->val;
+        switch (op) {
+            case ast::SV_ARITH_ADD: return std::make_shared<ast::IntLit>(x + y);
+            case ast::SV_ARITH_SUB: return std::make_shared<ast::IntLit>(x - y);
+            case ast::SV_ARITH_MUL: return std::make_shared<ast::IntLit>(x * y);
+            case ast::SV_ARITH_DIV: return y == 0 ? nullptr : std::make_shared<ast::IntLit>(x / y);
+        }
+        return nullptr;
+    }
+    double x = ai ? (double)ai->val : (double)af->val;
+    double y = bi ? (double)bi->val : (double)bf->val;
+    switch (op) {
+        case ast::SV_ARITH_ADD: return std::make_shared<ast::FloatLit>((float)(x + y));
+        case ast::SV_ARITH_SUB: return std::make_shared<ast::FloatLit>((float)(x - y));
+        case ast::SV_ARITH_MUL: return std::make_shared<ast::FloatLit>((float)(x * y));
+        case ast::SV_ARITH_DIV: return y == 0 ? nullptr : std::make_shared<ast::FloatLit>((float)(x / y));
+    }
+    return nullptr;
+}
 %}
 
 // request a pure (reentrant) parser
@@ -41,8 +70,9 @@ TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
 %type <sv_type_len> type
 %type <sv_comp_op> op
 %type <sv_expr> expr
-%type <sv_val> value
+%type <sv_val> value num_expr
 %type <sv_vals> valueList
+%type <sv_int> arith_op
 %type <sv_str> tbName colName
 %type <sv_strs> colNameList
 %type <sv_from> tableList
@@ -448,13 +478,48 @@ op:
     ;
 
 expr:
-        value
+        num_expr
     {
         $$ = std::static_pointer_cast<Expr>($1);
     }
     |   col
     {
         $$ = std::static_pointer_cast<Expr>($1);
+    }
+    ;
+
+arith_op:
+        '+'   { $$ = SV_ARITH_ADD; }
+    |   '-'   { $$ = SV_ARITH_SUB; }
+    |   '*'   { $$ = SV_ARITH_MUL; }
+    |   '/'   { $$ = SV_ARITH_DIV; }
+    ;
+
+/* 常量算术表达式（解析期折叠为单个字面量）；
+   注意词法把 "+5"/"-5" 吞为带符号字面量，因此 "3001-20" 到达语法层是两个相邻字面量，按加法折叠 */
+num_expr:
+        value
+    {
+        $$ = $1;
+    }
+    |   num_expr arith_op value
+    {
+        $$ = fold_arith($1, $2, $3);
+        if ($$ == nullptr) YYERROR;
+    }
+    |   num_expr VALUE_INT
+    {
+        $$ = fold_arith($1, SV_ARITH_ADD, std::make_shared<IntLit>($2));
+        if ($$ == nullptr) YYERROR;
+    }
+    |   num_expr VALUE_FLOAT
+    {
+        $$ = fold_arith($1, SV_ARITH_ADD, std::make_shared<FloatLit>($2));
+        if ($$ == nullptr) YYERROR;
+    }
+    |   '(' num_expr ')'
+    {
+        $$ = $2;
     }
     ;
 
@@ -470,9 +535,22 @@ setClauses:
     ;
 
 setClause:
-        colName '=' value
+        colName '=' num_expr
     {
         $$ = std::make_shared<SetClause>($1, $3);
+    }
+    |   colName '=' colName arith_op num_expr
+    {
+        $$ = std::make_shared<SetClause>($1, $3, (SvArithOp)$4, $5);
+    }
+    |   colName '=' colName VALUE_INT
+    {
+        /* "c_balance=c_balance-5" 词法形态：IDENT 后跟带符号 int 字面量，按加法处理 */
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_ADD, std::make_shared<IntLit>($4));
+    }
+    |   colName '=' colName VALUE_FLOAT
+    {
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_ADD, std::make_shared<FloatLit>($4));
     }
     ;
 

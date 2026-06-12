@@ -164,12 +164,19 @@ struct Col : public Expr {
             tab_name(std::move(tab_name_)), col_name(std::move(col_name_)), agg_type(agg_type_) {}
 };
 
+enum SvArithOp { SV_ARITH_ADD, SV_ARITH_SUB, SV_ARITH_MUL, SV_ARITH_DIV };
+
 struct SetClause : public TreeNode {
     std::string col_name;
     std::shared_ptr<Value> val;
+    std::string rhs_col;                  // 非空时表示 col_name = rhs_col <op> val（算术set子句）
+    SvArithOp op = SV_ARITH_ADD;
 
     SetClause(std::string col_name_, std::shared_ptr<Value> val_) :
             col_name(std::move(col_name_)), val(std::move(val_)) {}
+
+    SetClause(std::string col_name_, std::string rhs_col_, SvArithOp op_, std::shared_ptr<Value> val_) :
+            col_name(std::move(col_name_)), val(std::move(val_)), rhs_col(std::move(rhs_col_)), op(op_) {}
 };
 
 struct BinaryExpr : public TreeNode {

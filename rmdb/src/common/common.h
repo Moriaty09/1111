@@ -84,7 +84,12 @@ struct Condition {
     Value rhs_val;    // right-hand side value
 };
 
+enum ArithOp { ARITH_ADD, ARITH_SUB, ARITH_MUL, ARITH_DIV };
+
 struct SetClause {
     TabCol lhs;
     Value rhs;
+    bool is_arith = false;        // true时为算术set子句：lhs = rhs_col <op> rhs
+    TabCol rhs_col;
+    ArithOp arith_op = ARITH_ADD;
 };

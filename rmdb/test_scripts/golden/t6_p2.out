@@ -1,0 +1,8 @@
+failure
+failure
+failure
+| order_id | amount | region |
+| 2 | 250 | Shanghai |
+| 4 | 250 | Shenzhen |
+| 1 | 100 | Beijing |
+| 3 | 99.5 | GuangzhouCity |

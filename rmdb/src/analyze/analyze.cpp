@@ -195,6 +195,25 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
             set_clause.lhs = {.tab_name = x->tab_name, .col_name = sv_set_clause->col_name};
             auto col = tab.get_col(sv_set_clause->col_name);  // 列不存在时抛出ColumnNotFoundError
             set_clause.rhs = convert_sv_value(sv_set_clause->val);
+            if (!sv_set_clause->rhs_col.empty()) {
+                // 算术set子句：lhs = rhs_col <op> 常量。两侧列与常量都必须是数值类型
+                set_clause.is_arith = true;
+                set_clause.rhs_col = {.tab_name = x->tab_name, .col_name = sv_set_clause->rhs_col};
+                auto rcol = tab.get_col(sv_set_clause->rhs_col);
+                if ((col->type != TYPE_INT && col->type != TYPE_FLOAT) ||
+                    (rcol->type != TYPE_INT && rcol->type != TYPE_FLOAT) ||
+                    (set_clause.rhs.type != TYPE_INT && set_clause.rhs.type != TYPE_FLOAT)) {
+                    throw IncompatibleTypeError(coltype2str(col->type), coltype2str(set_clause.rhs.type));
+                }
+                switch (sv_set_clause->op) {
+                    case ast::SV_ARITH_ADD: set_clause.arith_op = ARITH_ADD; break;
+                    case ast::SV_ARITH_SUB: set_clause.arith_op = ARITH_SUB; break;
+                    case ast::SV_ARITH_MUL: set_clause.arith_op = ARITH_MUL; break;
+                    case ast::SV_ARITH_DIV: set_clause.arith_op = ARITH_DIV; break;
+                }
+                query->set_clauses.push_back(set_clause);
+                continue;
+            }
             // int字面量赋值给float列时自动提升
             if (col->type == TYPE_FLOAT && set_clause.rhs.type == TYPE_INT) {
                 set_clause.rhs.set_float(static_cast<float>(set_clause.rhs.int_val));

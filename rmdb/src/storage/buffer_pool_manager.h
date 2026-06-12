@@ -10,12 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cassert>
 #include <list>
 #include <unordered_map>
 #include <vector>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 #include "disk_manager.h"
 #include "errors.h"
@@ -32,12 +37,21 @@ class BufferPoolManager {
     DiskManager *disk_manager_;
     Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
     std::mutex latch_;      // 用于共享数据结构的并发控制
+    bool use_mmap_ = true;  // pages_是否来自mmap（失败时回退new[]）
 
    public:
     BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
         : pool_size_(pool_size), disk_manager_(disk_manager) {
-        // 为buffer pool分配一块连续的内存空间
-        pages_ = new Page[pool_size_];
+        // 为buffer pool分配一块连续的内存空间。
+        // 用mmap匿名映射替代new Page[]：内核按需零填充，避免启动期对全池(256MB)做memset。
+        // 全零内存与Page构造后的状态等价（data_清零、is_dirty_=false、pin_count_=0）；
+        // id_在帧被update_page分配前从不被读取，零值无影响。
+        pages_ = static_cast<Page *>(mmap(nullptr, sizeof(Page) * pool_size_, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (pages_ == MAP_FAILED) {
+            pages_ = new Page[pool_size_];
+            use_mmap_ = false;
+        }
         // 可以被Replacer改变
         if (REPLACER_TYPE.compare("LRU"))
             replacer_ = new LRUReplacer(pool_size_);
@@ -53,7 +67,11 @@ class BufferPoolManager {
     }
 
     ~BufferPoolManager() {
-        delete[] pages_;
+        if (use_mmap_) {
+            munmap(pages_, sizeof(Page) * pool_size_);
+        } else {
+            delete[] pages_;
+        }
         delete replacer_;
     }
 

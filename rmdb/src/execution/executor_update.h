@@ -46,10 +46,35 @@ class UpdateExecutor : public AbstractExecutor {
                 context_->txn_mgr_->mvcc_check_write_conflict(tab_name_, rid, context_->txn_);
             }
             auto old_rec = fh_->get_record(rid, context_);
-            // 生成更新后的记录
+            // 生成更新后的记录（算术set子句按SQL语义全部读取更新前的旧值求值）
             RmRecord new_rec(old_rec->size, old_rec->data);
             for (auto &set_clause : set_clauses_) {
                 auto col = tab_.get_col(set_clause.lhs.col_name);
+                if (set_clause.is_arith) {
+                    auto rcol = tab_.get_col(set_clause.rhs_col.col_name);
+                    double lv = (rcol->type == TYPE_INT) ? (double)*(int *)(old_rec->data + rcol->offset)
+                                                         : (double)*(float *)(old_rec->data + rcol->offset);
+                    double rv = (set_clause.rhs.type == TYPE_INT) ? (double)set_clause.rhs.int_val
+                                                                  : (double)set_clause.rhs.float_val;
+                    double res = 0;
+                    switch (set_clause.arith_op) {
+                        case ARITH_ADD: res = lv + rv; break;
+                        case ARITH_SUB: res = lv - rv; break;
+                        case ARITH_MUL: res = lv * rv; break;
+                        case ARITH_DIV:
+                            if (rv == 0) throw InternalError("division by zero in set clause");
+                            res = lv / rv;
+                            break;
+                    }
+                    if (col->type == TYPE_INT) {
+                        int v = (int)res;
+                        memcpy(new_rec.data + col->offset, &v, sizeof(int));
+                    } else {
+                        float v = (float)res;
+                        memcpy(new_rec.data + col->offset, &v, sizeof(float));
+                    }
+                    continue;
+                }
                 memcpy(new_rec.data + col->offset, set_clause.rhs.raw->data, col->len);
             }
             // 唯一性检查：新key与旧key不同时，新key不能已存在于索引中

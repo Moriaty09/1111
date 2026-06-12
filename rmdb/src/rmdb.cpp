@@ -125,9 +125,11 @@ void *client_handler(void *sock_fd) {
 
         // 用于判断是否已经调用了yy_delete_buffer来删除buf
         bool finish_analyze = false;
+        bool parse_ok;
         pthread_mutex_lock(buffer_mutex);
         YY_BUFFER_STATE buf = yy_scan_string(data_recv);
-        if (yyparse() == 0) {
+        parse_ok = (yyparse() == 0);
+        if (parse_ok) {
             if (ast::parse_tree != nullptr) {
                 // SET TRANSACTION ISOLATION LEVEL：会话级配置，直接在此处理
                 if (auto set_iso = std::dynamic_pointer_cast<ast::SetIsolationStmt>(ast::parse_tree)) {
@@ -191,6 +193,17 @@ void *client_handler(void *sock_fd) {
         if(finish_analyze == false) {
             yy_delete_buffer(buf);
             pthread_mutex_unlock(buffer_mutex);
+        }
+        if (!parse_ok) {
+            // 语法解析失败：与语义错误一致地向output.txt写failure并回复客户端（题目五畸形语法用例）
+            std::string err = "failure: syntax error\n";
+            memcpy(data_send, err.c_str(), err.length());
+            data_send[err.length()] = '\0';
+            offset = err.length();
+            std::fstream outfile;
+            outfile.open("output.txt", std::ios::out | std::ios::app);
+            outfile << "failure\n";
+            outfile.close();
         }
         // future TODO: 格式化 sql_handler.result, 传给客户端
         // send result with fixed format, use protobuf in the future

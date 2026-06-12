@@ -21,13 +21,15 @@ def restart_server(db):
     t0 = time.time()
     proc = subprocess.Popen(['./bin/rmdb', db], cwd=BUILD, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    # 模拟评测：反复重连+执行查询，直到成功视为恢复完成
+    # 模拟评测：反复重连+执行查询，直到成功视为恢复完成。
+    # 官方探测语句是小表(district 20行)；存在probe表时优先用之，避免探测查询自身的扫描成本污染计时
+    probe = 'select * from probe;' if os.path.exists(os.path.join(BUILD, db, 'probe')) else 'select * from t1;'
     while True:
         if proc.poll() is not None:
             raise RuntimeError('server died on restart')
         try:
             sock = socket.create_connection(('127.0.0.1', PORT), timeout=0.5)
-            reply = send_sql(sock, 'select * from t1;', timeout=5)
+            reply = send_sql(sock, probe, timeout=5)
             if reply and reply != '<TIMEOUT>':
                 return proc, sock, time.time() - t0, reply
             sock.close()

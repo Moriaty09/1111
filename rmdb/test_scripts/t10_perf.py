@@ -5,11 +5,15 @@ import sys
 from sqltest import start_server, send_sql
 from t10_test import crash_server, restart_server, stop_server
 
-N = 20000
+# 重放需明显超过固定启动成本(进程拉起+轮询粒度~0.1s)才能让t2/t1比值可测；
+# 100k条insert日志的重放约0.2~0.4s，checkpoint后仅重放50条
+N = 100000
 
 
 def load_and_crash(db, with_ckpt):
     proc, sock = start_server(db, fresh=True)
+    send_sql(sock, 'create table probe (id int);')
+    send_sql(sock, 'insert into probe values (1);')
     send_sql(sock, 'create table t1 (id int, num int);')
     for i in range(1, N + 1):
         send_sql(sock, 'insert into t1 values(%d, %d);' % (i, i))
