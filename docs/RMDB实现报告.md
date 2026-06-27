@@ -4,7 +4,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 代码基线 | 大赛官方 RMDB 框架（`rmdb/`，Mulan PSL v2，人民大学） |
+| 代码基线 | 大赛官方 RMDB 框架（仓库根目录，Mulan PSL v2，人民大学） |
 | 完成范围 | 题目一 ～ 题目十 全部实现 |
 | 报告日期 | 2026-06-12 |
 | 开发/自测环境 | macOS (Apple Silicon, arm64)，AppleClang，CMake ≥3.16，bison 3.8.2 (homebrew)，flex 2.6.4 |
@@ -988,7 +988,7 @@ float 三态：常规 6 位小数（`std::to_string`）/ UNION 紧凑 `%g` / EXP
 | 6 | macOS 共享库链接失败 | `records`/`recoverys` SHARED 目标未声明依赖（Linux 容忍未定义符号故官方未察觉） | 补 `target_link_libraries`（两处 CMakeLists） |
 | 7 | 服务端口写死 8765 | 本机被占冲突 | `RMDB_PORT` 环境变量覆盖，默认值不变（不影响评测） |
 
-## 14. 测试基础设施（`rmdb/test_scripts/`）
+## 14. 测试基础设施（`test_scripts/`）
 
 **驱动协议**（`sqltest.py`）：与服务端原生协议直连——每 `send()` 一条语句、读响应至 `\0` 终止符；`crash` 指令直发并等待进程退出；语句按分号切分、支持多行；服务端 stdout 静默、判分内容取 `build/<db>/output.txt` 与客户端回复两通道。大结果集从 output.txt 增量读取（客户端缓冲 8KB 截断为框架行为）。
 
@@ -1067,7 +1067,7 @@ make -j8                          # 全部 20 个 target
 # 题目一单元测试（务必在干净目录：StorageTest 会删除 cwd 的 0.txt~31.txt）
 mkdir -p t1 && cd t1 && ../bin/unit_test
 
-# 题目二~十自测（rmdb/test_scripts 下）
+# 题目二~十自测（`test_scripts/` 下）
 python3 sqltest.py <db> <sql文件>
 python3 t3_stress.py ; python3 t7_perf.py
 python3 t9_test.py   ; python3 t9_test2.py
